@@ -1,0 +1,31 @@
+{
+  "name": "private-forge",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Private Forge — local-LLM agentic software development workbench with Kanban, 9-step task wizard, durable execution, Glossary/ADR/Retro knowledge, and observability dashboards",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22.19"
+  },
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "lint": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "check": "npm run lint && npm run check -w @pforge/web && npm test",
+    "db:migrate": "tsx packages/server/src/cli.ts migrate",
+    "start": "tsx packages/server/src/index.ts",
+    "dev": "tsx watch packages/server/src/index.ts",
+    "web:dev": "npm run dev -w @pforge/web",
+    "web:build": "npm run build -w @pforge/web",
+    "build": "npm run build -w @pforge/web"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.9",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.2",
+    "vitest": "^5.1.1"
+  }
+}

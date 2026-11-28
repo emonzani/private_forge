@@ -1,0 +1,10 @@
+node_modules/
+data/
+.env
+packages/web/dist/
+packages/web/.svelte-kit/
+*.log
+.DS_Store
+Thumbs.db
+skills/*
+!skills/.gitkeep

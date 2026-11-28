@@ -1,0 +1,113 @@
+<script lang="ts">
+  import { onDestroy, onMount } from "svelte";
+  import uPlot from "uplot";
+  import "uplot/dist/uPlot.min.css";
+
+  interface SeriesSpec {
+    label: string;
+    stroke: string;
+    fill?: string;
+    values: number[];
+  }
+
+  let {
+    title,
+    timestamps,
+    series,
+    height = 190,
+  }: {
+    title: string;
+    timestamps: number[];
+    series: SeriesSpec[];
+    height?: number;
+  } = $props();
+
+  let hostEl: HTMLDivElement | undefined = $state();
+  let plot: uPlot | null = null;
+  let ro: ResizeObserver | null = null;
+
+  function render() {
+    if (!hostEl) return;
+    plot?.destroy();
+    plot = null;
+    if (timestamps.length < 2) return;
+
+    const width = Math.max(240, hostEl.clientWidth - 4);
+    const styles = getComputedStyle(document.documentElement);
+    const axisStroke = styles.getPropertyValue("--ink-3").trim() || "#8894a8";
+    const gridStroke = styles.getPropertyValue("--border-subtle").trim() || "rgba(138,148,166,0.14)";
+    const data: uPlot.AlignedData = [timestamps, ...series.map((s) => s.values)];
+    const uSeries: uPlot.Series[] = [
+      {},
+      ...series.map((s) => ({
+        label: s.label,
+        stroke: s.stroke,
+        width: 2,
+        fill: s.fill,
+      })),
+    ];
+
+    plot = new uPlot(
+      {
+        width,
+        height,
+        series: uSeries,
+        axes: [
+          { stroke: axisStroke, grid: { stroke: gridStroke } },
+          { stroke: axisStroke, grid: { stroke: gridStroke } },
+        ],
+        scales: { x: { time: true } },
+        legend: { show: true },
+      },
+      data,
+      hostEl,
+    );
+  }
+
+  onMount(() => {
+    render();
+    if (hostEl && typeof ResizeObserver !== "undefined") {
+      ro = new ResizeObserver(() => {
+        if (plot && hostEl) plot.setSize({ width: Math.max(260, hostEl.clientWidth - 4), height });
+      });
+      ro.observe(hostEl);
+    }
+  });
+
+  $effect(() => {
+    timestamps;
+    series;
+    render();
+  });
+
+  onDestroy(() => {
+    ro?.disconnect();
+    plot?.destroy();
+  });
+</script>
+
+<div class="chart-card card">
+  <div class="chart-head">{title}</div>
+  {#if timestamps.length < 2}
+    <div class="empty-state">Collecting time-series samples…</div>
+  {:else}
+    <div bind:this={hostEl} class="chart-host" role="img" aria-label={title}></div>
+  {/if}
+</div>
+
+<style>
+  .chart-card {
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-2);
+  }
+  .chart-head {
+    font-size: var(--text-sm);
+    font-weight: 600;
+    color: var(--ink-1);
+  }
+  .chart-host {
+    width: 100%;
+    overflow: hidden;
+  }
+</style>

@@ -1,0 +1,16 @@
+{
+  "name": "@pforge/metrics",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@pforge/core": "*",
+    "@pforge/db": "*",
+    "@pforge/llm": "*",
+    "@pforge/shared": "*",
+    "systeminformation": "^5.33.23"
+  }
+}

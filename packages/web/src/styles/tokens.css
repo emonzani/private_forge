@@ -1,0 +1,130 @@
+/*
+ * Private Forge Design Tokens
+ * Calm, eye-friendly editorial workspace palette with WCAG 2.2 AA calibrated contrasts (>=4.5:1),
+ * coherent spacing/type scale, Dark (default) & Light themes, and reduced-motion respect.
+ */
+:root,
+[data-theme="dark"] {
+  color-scheme: dark;
+  --bg-canvas: #121417;
+  --bg-surface: #181b20;
+  --bg-elevated: #1f232a;
+  --bg-subtle: #262b34;
+  --bg-hover: #2c333f;
+
+  --border-subtle: #282e38;
+  --border-default: #353d4b;
+  --border-strong: #4b566a;
+
+  --ink-0: #f0f3f7;
+  --ink-1: #cdd4df;
+  --ink-2: #9aa5b6;
+  --ink-3: #8894a8; /* >= 5.2:1 on --bg-surface (WCAG AA) */
+
+  --accent: #e47d54;
+  --accent-hover: #ef8d66;
+  --accent-ink: #14100e;
+  --accent-soft: rgba(228, 125, 84, 0.14);
+  --accent-line: rgba(228, 125, 84, 0.38);
+
+  --ok: #5bc088;
+  --ok-soft: rgba(91, 192, 136, 0.14);
+  --ok-line: rgba(91, 192, 136, 0.36);
+
+  --info: #74aee8;
+  --info-soft: rgba(116, 174, 232, 0.14);
+  --info-line: rgba(116, 174, 232, 0.36);
+
+  --warn: #e5b256;
+  --warn-soft: rgba(229, 178, 86, 0.15);
+  --warn-line: rgba(229, 178, 86, 0.38);
+
+  --danger: #e87474;
+  --danger-soft: rgba(232, 116, 116, 0.15);
+  --danger-line: rgba(232, 116, 116, 0.38);
+
+  --focus-ring: 0 0 0 2px var(--bg-canvas), 0 0 0 4px var(--accent);
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.22);
+  --shadow-md: 0 14px 36px rgba(0, 0, 0, 0.44);
+}
+
+[data-theme="light"] {
+  color-scheme: light;
+  --bg-canvas: #f5f4f0;
+  --bg-surface: #ffffff;
+  --bg-elevated: #faf9f6;
+  --bg-subtle: #eeece6;
+  --bg-hover: #e5e2da;
+
+  --border-subtle: #e4e0d8;
+  --border-default: #d2cdc2;
+  --border-strong: #b0a99c;
+
+  --ink-0: #181b20;
+  --ink-1: #353b45;
+  --ink-2: #525a67;
+  --ink-3: #5e6776; /* >= 5.3:1 on --bg-canvas & --bg-surface (WCAG AA) */
+
+  --accent: #bf4e25;
+  --accent-hover: #a7401b;
+  --accent-ink: #ffffff;
+  --accent-soft: rgba(191, 78, 37, 0.1);
+  --accent-line: rgba(191, 78, 37, 0.32);
+
+  --ok: #1f7446;
+  --ok-soft: rgba(31, 116, 70, 0.1);
+  --ok-line: rgba(31, 116, 70, 0.28);
+
+  --info: #1f5da0;
+  --info-soft: rgba(31, 93, 160, 0.1);
+  --info-line: rgba(31, 93, 160, 0.28);
+
+  --warn: #8c5e0e;
+  --warn-soft: rgba(140, 94, 14, 0.12);
+  --warn-line: rgba(140, 94, 14, 0.3);
+
+  --danger: #b32c2c;
+  --danger-soft: rgba(179, 44, 44, 0.1);
+  --danger-line: rgba(179, 44, 44, 0.28);
+
+  --focus-ring: 0 0 0 2px var(--bg-canvas), 0 0 0 4px var(--accent);
+  --shadow-card: 0 1px 2px rgba(24, 27, 32, 0.05), 0 1px 3px rgba(24, 27, 32, 0.03);
+  --shadow-md: 0 14px 36px rgba(24, 27, 32, 0.12);
+}
+
+:root {
+  --font-sans: "Plus Jakarta Sans Variable", "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono Variable", "JetBrains Mono", ui-monospace, monospace;
+
+  --text-xs: 0.75rem;
+  --text-sm: 0.84rem;
+  --text-base: 0.9375rem;
+  --text-lg: 1.08rem;
+  --text-xl: 1.35rem;
+  --text-2xl: 1.65rem;
+
+  --sp-1: 4px;
+  --sp-2: 8px;
+  --sp-3: 12px;
+  --sp-4: 16px;
+  --sp-5: 20px;
+  --sp-6: 24px;
+  --sp-8: 32px;
+
+  --radius-sm: 7px;
+  --radius-md: 11px;
+  --radius-lg: 14px;
+  --radius-pill: 999px;
+
+  --t-fast: 130ms cubic-bezier(0.2, 0, 0, 1);
+  --t-med: 220ms cubic-bezier(0.2, 0, 0, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

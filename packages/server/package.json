@@ -1,0 +1,20 @@
+{
+  "name": "@pforge/server",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@fastify/cookie": "^11.1.5",
+    "@fastify/rate-limit": "^11.3.0",
+    "@fastify/static": "^10.1.12",
+    "@pforge/core": "*",
+    "@pforge/db": "*",
+    "@pforge/llm": "*",
+    "@pforge/metrics": "*",
+    "@pforge/shared": "*",
+    "fastify": "^5.12.8"
+  }
+}
