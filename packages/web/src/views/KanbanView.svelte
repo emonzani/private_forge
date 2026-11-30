@@ -148,7 +148,7 @@
 </section>
 
 <style>
-  .kanban-wrap { display: flex; flex-direction: column; gap: var(--sp-4); flex: 1; min-height: 0; }
+  .kanban-wrap { display: flex; flex-direction: column; gap: var(--sp-4); flex: 1; min-height: 0; min-width: 0; }
   .view-head { display: flex; justify-content: space-between; align-items: flex-start; gap: var(--sp-4); flex-wrap: wrap; }
   .view-head h1 { margin: 0; font-size: var(--text-xl); }
   .view-head > div { flex: 1 1 280px; min-width: 0; }
@@ -157,8 +157,12 @@
   .path-chip { max-width: min(420px, 100%); }
   .path-chip code { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: rtl; text-align: left; }
   /* Columns with tasks share the width; empty columns shrink to a narrow lane so the whole flow fits. */
+  /* Seven equal-width columns; below 7 × 150px the board scrolls horizontally instead of squeezing. */
   .board {
-    display: flex;
+    display: grid;
+    grid-template-columns: repeat(7, minmax(150px, 1fr));
+    /* min-width: 0 lets the grid scroll inside the page instead of widening it to 7 × min track. */
+    min-width: 0;
     gap: var(--sp-3);
     overflow-x: auto;
     padding-bottom: var(--sp-2);
@@ -167,8 +171,7 @@
     align-items: stretch;
   }
   .col {
-    flex: 1 1 236px;
-    min-width: 236px;
+    min-width: 0;
     background: var(--bg-surface);
     border: 1px solid var(--border-subtle);
     border-radius: var(--radius-md);
@@ -176,7 +179,7 @@
     flex-direction: column;
     min-height: 420px;
   }
-  .col.col-empty-state { flex: 0 1 132px; min-width: 112px; background: transparent; border-style: dashed; }
+  .col.col-empty-state { background: transparent; border-style: dashed; }
   .col-head {
     display: flex;
     justify-content: space-between;
@@ -188,7 +191,7 @@
     font-weight: 600;
     color: var(--ink-1);
   }
-  .col-title { display: inline-flex; align-items: center; gap: 7px; }
+  .col-title { display: inline-flex; align-items: center; gap: 7px; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .col-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ink-3); }
   .col-dot.col-todo { background: var(--info); }
   .col-dot.col-in_progress { background: var(--accent); }
@@ -260,6 +263,10 @@
     background: var(--bg-surface);
   }
   .task-actions:empty { display: none; }
+  /* Narrow equal-width columns: let Resume/Cancel wrap instead of overflowing the card. */
+  .task-actions { flex-wrap: wrap; }
+  /* Contain the sr-only status text inside the scrolling board (it would otherwise widen the document). */
+  .sub-chip { position: relative; }
   /* On pointer devices the per-card actions appear on hover/focus, so a column of drafts is not a wall of buttons.
      Paused cards keep them visible because resuming is the next step. Touch devices always show them. */
   @media (hover: hover) and (pointer: fine) {
@@ -282,7 +289,7 @@
     overflow: hidden;
   }
   @media (max-width: 820px) {
-    .board { scroll-snap-type: x mandatory; }
+    .board { scroll-snap-type: x mandatory; grid-template-columns: repeat(7, minmax(240px, 80vw)); }
     .col { scroll-snap-align: start; }
   }
 </style>
