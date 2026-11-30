@@ -786,6 +786,8 @@ export async function createServer(config: AppConfig, opts: { startBackground?: 
   app.get("/api/v1/skills", async () => skills.list());
 
   // --- SSE (ACL-filtered per user) ---
+  /** End functions of the open SSE streams, so close() can terminate them before app.close(). */
+  const sseStreams = new Set<() => void>();
   app.get("/api/v1/events", async (req, reply) => {
     const user = req.authUser!;
     let allowed = await auth.accessibleProjectIds(user);
@@ -808,6 +810,7 @@ export async function createServer(config: AppConfig, opts: { startBackground?: 
     const cleanup = () => {
       if (closed) return;
       closed = true;
+      sseStreams.delete(endStream);
       if (ping) {
         clearInterval(ping);
         ping = null;
@@ -819,6 +822,13 @@ export async function createServer(config: AppConfig, opts: { startBackground?: 
       unsub?.();
       unsub = null;
     };
+    /** Ends this stream from the server side (shutdown): a hijacked reply is never closed by Fastify. */
+    const endStream = () => {
+      cleanup();
+      if (!reply.raw.writableEnded) reply.raw.end();
+      reply.raw.socket?.destroy();
+    };
+    sseStreams.add(endStream);
 
     const safeWrite = (chunk: string) => {
       if (closed || reply.raw.writableEnded || reply.raw.destroyed) {
@@ -897,6 +907,8 @@ export async function createServer(config: AppConfig, opts: { startBackground?: 
       metrics.stop();
       pipeline.stop();
       llm.stopPolling();
+      // Open SSE streams would keep app.close() waiting forever (one per browser tab with the UI open).
+      for (const end of [...sseStreams]) end();
       await app.close();
       await db.close();
     },
