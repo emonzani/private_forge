@@ -1,0 +1,35 @@
+# Private Forge
+
+> Self-hosted workbench that drives a local OpenAI-compatible LLM through a disciplined software lifecycle: a 9-step task wizard (grill, spec, tickets), an automated pipeline (implement, two-axis code review, merge, retrospective) in isolated git worktrees and an OS sandbox, and a knowledge base (glossary, ADRs, retrospectives) injected into every prompt.
+
+## Connect
+
+- Base URL: `http://<host>:3900`. REST under `/api/v1`, JSON bodies.
+- Auth for scripts and agents: `Authorization: Bearer <API key>` (create one with `POST /api/v1/auth/api-keys` while signed in). Bearer requests need no CSRF token.
+- Browser sessions use the `pforge_session` cookie plus the `x-csrf-token` header on POST/PUT/PATCH/DELETE.
+- Live events: `GET /api/v1/events` (server-sent events, filtered by the caller's projects).
+
+## Main endpoints
+
+- Projects: `GET /api/v1/projects`, `GET /api/v1/projects/{id}`, `POST /api/v1/projects` (admin), `PATCH /api/v1/projects/{id}`.
+- Tasks: `GET /api/v1/projects/{id}/tasks` (board), `POST /api/v1/projects/{id}/tasks` (`title`, `type`: feature|bug|refactor|chore, `priority`, `todoMd`, optional `parentId`), `GET|PATCH|DELETE /api/v1/tasks/{id}`.
+- Task control: `POST /api/v1/tasks/{id}/move` (`status`: new|todo), `/pause`, `/resume`, `/cancel`, `/approve-merge` (maintainer), `/request-changes` (`feedback`).
+- Wizard (draft tasks only): `POST /api/v1/tasks/{id}/wizard/grill` (`message`), `/wizard/finalize-grill`, `/wizard/to-spec`, `/wizard/to-tickets`.
+- Runs: `GET /api/v1/runs`, `GET /api/v1/runs/{id}` (checkpoints), `GET /api/v1/runs/{id}/diff`, `GET /api/v1/tasks/{id}/runs`.
+- Knowledge: `GET|POST /api/v1/projects/{id}/glossary`, `GET|POST /api/v1/projects/{id}/adrs`, `GET /api/v1/projects/{id}/retros`, `PATCH|DELETE /api/v1/glossary/{id}`, `PATCH|DELETE /api/v1/adrs/{id}`.
+- System: `GET /health`, `GET /metrics` (Prometheus), `GET /api/v1/skills`, `GET /api/v1/sandbox/status`, `GET /api/v1/dashboards/overview`.
+
+## Task states
+
+new (draft) → todo → in_progress (implement + review per subtask) → review (whole branch) → completed (merge policy) → retro (only after hard runs or bugs) → done. A paused task shows its reason in `reviewFeedback`; fix the cause and call `/resume`.
+
+## Rules
+
+- Only `new` and `todo` can be set by clients; later states belong to the pipeline.
+- Project roles: viewer < contributor < maintainer < owner; administrators act as owner everywhere.
+- Global glossary terms and project host paths (working directory, docs folder, git remote, HiveVault URL) are admin-only.
+
+## Docs
+
+- [Installation](guides/installation.md), [Administrator](guides/administrator.md), [Operator](guides/operator.md), [User](guides/user.md)
+- [Architecture](architecture.md), [Security model](security/security.md)
