@@ -20,6 +20,7 @@ import {
   type ProjectInput,
   type ProjectRole,
   type TaskPriority,
+  type TaskType,
   type TaskStatus,
   type User,
 } from "@pforge/core";
@@ -29,6 +30,8 @@ import { MetricsService } from "@pforge/metrics";
 import {
   AppError,
   badRequest,
+  conflict,
+  DEFAULT_SANDBOX_CONFIG,
   forbidden,
   logger,
   notFound,
@@ -40,6 +43,25 @@ import {
 
 const log = logger("server");
 const SESSION_COOKIE = "pforge_session";
+const SSE_ACL_RECHECK_MS = 15_000;
+
+const USER_EDITABLE_TASK_FIELDS = [
+  "title",
+  "type",
+  "priority",
+  "labels",
+  "baseBranch",
+  "extraFiles",
+  "todoMd",
+  "specMd",
+  "acceptanceCriteria",
+  "blockedBy",
+  "wizardStep",
+  "boardOrder",
+] as const;
+
+/** Statuses a user may move a task to; later stages are reached only through the pipeline. */
+const USER_MOVE_STATUSES: TaskStatus[] = ["new", "todo"];
 
 declare module "fastify" {
   interface FastifyRequest {
@@ -81,7 +103,15 @@ export async function createServer(config: AppConfig, opts: { startBackground?: 
   const skills = new SkillRegistry(config.skillsDir);
   const tasks = new TaskService(db, projects, events);
   const wizard = new WizardService(llm, projects, tasks, knowledge, skills);
-  const pipeline = new TaskPipeline(db, llm, projects, tasks, knowledge, skills, events, config.dataDir);
+  const sandboxConfig = config.sandbox ?? DEFAULT_SANDBOX_CONFIG;
+  const sandboxCacheDir = resolve(config.dataDir, "sandbox-bin");
+  const sandboxStatus = detectSandbox(sandboxConfig, { cacheDir: sandboxCacheDir });
+  if (!sandboxStatus.enforced && sandboxConfig.mode !== "strict") {
+    log.warn("agent shell commands will run WITHOUT an OS sandbox; set SANDBOX_MODE=strict to refuse them", {
+      details: sandboxStatus.details,
+    });
+  }
+  const pipeline = new TaskPipeline(db, llm, projects, tasks, knowledge, skills, events, config.dataDir, sandboxConfig);
   const metrics = new MetricsService(db, llm, pipeline);
 
   // Forward live LLM token chunks into EventBus so SSE streams them to UI
@@ -166,6 +196,32 @@ export async function createServer(config: AppConfig, opts: { startBackground?: 
     if (req.authUser?.role !== "admin") throw forbidden("Administrator role required");
   };
 
+  /** Wizard steps rewrite todo/spec and replace subtasks: only safe while the task is a draft the pipeline ignores. */
+  const requireDraft = (task: { status: TaskStatus; parentId: string | null }) => {
+    if (task.parentId || task.status !== "new") {
+      throw conflict(`Wizard steps only apply to draft tasks (status "new"); this task is "${task.status}"`);
+    }
+  };
+
+  /**
+   * Host paths and outbound URLs (working dir, docs folder, git remote, HiveVault URL) give the server's
+   * filesystem and network to whoever sets them, so only admins may set or change them.
+   */
+  const requireAdminForHostFields = (
+    req: FastifyRequest,
+    body: Partial<ProjectInput>,
+    cur?: { workingDir: string; docsFolder: string | null; remoteUrl: string | null; hiveConfig: { url: string } | null },
+  ) => {
+    if (req.authUser?.role === "admin") return;
+    const changed = (next: unknown, prev: unknown) => next !== undefined && (next || null) !== (prev || null);
+    const touched =
+      changed(body.workingDir?.trim(), cur?.workingDir) ||
+      changed(body.docsFolder === undefined ? undefined : body.docsFolder?.trim() ?? null, cur?.docsFolder) ||
+      changed(body.remoteUrl === undefined ? undefined : body.remoteUrl?.trim() ?? null, cur?.remoteUrl) ||
+      changed(body.hiveConfig === undefined ? undefined : body.hiveConfig?.url?.trim() ?? null, cur?.hiveConfig?.url);
+    if (touched) throw forbidden("Only administrators can set a project's working directory, docs folder, git remote or HiveVault URL");
+  };
+
   // --- Health & Prometheus ---
   app.get("/health", async () => ({ status: "ok", time: new Date().toISOString() }));
   app.get("/metrics", async (_req, reply) => reply.type("text/plain; version=0.0.4").send(registry.render()));
@@ -177,7 +233,10 @@ export async function createServer(config: AppConfig, opts: { startBackground?: 
     csrfToken: req.csrfToken ?? null,
   }));
 
-  app.post("/api/v1/auth/setup", async (req, reply) => {
+  // Password endpoints get a tight per-IP limit on top of the global one (brute force).
+  const authRateLimit = { config: { rateLimit: { max: 10, timeWindow: "1 minute" } } };
+
+  app.post("/api/v1/auth/setup", authRateLimit, async (req, reply) => {
     const body = (req.body ?? {}) as { username?: string; displayName?: string; password?: string };
     if (!body.username || !body.password) throw badRequest("username and password are required");
     await auth.setupFirstAdmin({ username: body.username, displayName: body.displayName || body.username, password: body.password });
@@ -186,7 +245,7 @@ export async function createServer(config: AppConfig, opts: { startBackground?: 
     return { user: sess.user, csrfToken: sess.csrfToken };
   });
 
-  app.post("/api/v1/auth/login", async (req, reply) => {
+  app.post("/api/v1/auth/login", authRateLimit, async (req, reply) => {
     const body = (req.body ?? {}) as { username?: string; password?: string };
     if (!body.username || !body.password) throw badRequest("username and password are required");
     const sess = await auth.login(body.username, body.password);
@@ -268,6 +327,7 @@ export async function createServer(config: AppConfig, opts: { startBackground?: 
   });
 
   app.post("/api/v1/llm/endpoints/:id/probe", async (req) => {
+    requireAdmin(req);
     const { id } = req.params as { id: string };
     return llm.probe(id);
   });
@@ -276,6 +336,8 @@ export async function createServer(config: AppConfig, opts: { startBackground?: 
   app.get("/api/v1/projects", async (req) => projects.listForUser(req.authUser!));
 
   app.post("/api/v1/projects", async (req) => {
+    // A project always points the server at a host directory (workingDir), so creating one is admin-only.
+    requireAdmin(req);
     return projects.create(req.body as ProjectInput, req.authUser!);
   });
 
@@ -289,7 +351,9 @@ export async function createServer(config: AppConfig, opts: { startBackground?: 
   app.patch("/api/v1/projects/:id", async (req) => {
     const { id } = req.params as { id: string };
     await auth.requireProjectRole(req.authUser!, id, "maintainer");
-    return projects.update(id, req.body as Partial<ProjectInput>);
+    const body = (req.body ?? {}) as Partial<ProjectInput>;
+    requireAdminForHostFields(req, body, await projects.get(id));
+    return projects.update(id, body);
   });
 
   app.delete("/api/v1/projects/:id", async (req) => {
@@ -327,7 +391,9 @@ export async function createServer(config: AppConfig, opts: { startBackground?: 
   // --- Glossary (Global & Project) ---
   app.get("/api/v1/glossary", async () => knowledge.listGlossary(null));
 
+  // Global terms are injected into every project's prompts, so only admins may write them.
   app.post("/api/v1/glossary", async (req) => {
+    requireAdmin(req);
     const body = req.body as { term: string; definition: string; aliases?: string[] };
     return knowledge.createGlossaryTerm({ projectId: null, ...body, userId: req.authUser!.id });
   });
@@ -337,6 +403,8 @@ export async function createServer(config: AppConfig, opts: { startBackground?: 
     const existing = await knowledge.getGlossaryTerm(id);
     if (existing.projectId) {
       await auth.requireProjectRole(req.authUser!, existing.projectId, "contributor");
+    } else {
+      requireAdmin(req);
     }
     const body = req.body as Partial<{ term: string; definition: string; aliases: string[] }>;
     return knowledge.updateGlossaryTerm(id, body, req.authUser!.id);
@@ -347,6 +415,8 @@ export async function createServer(config: AppConfig, opts: { startBackground?: 
     const existing = await knowledge.getGlossaryTerm(id);
     if (existing.projectId) {
       await auth.requireProjectRole(req.authUser!, existing.projectId, "contributor");
+    } else {
+      requireAdmin(req);
     }
     await knowledge.deleteGlossaryTerm(id);
     return { ok: true };
@@ -424,6 +494,7 @@ export async function createServer(config: AppConfig, opts: { startBackground?: 
     const body = req.body as {
       parentId?: string | null;
       title: string;
+      type?: TaskType;
       priority?: TaskPriority;
       labels?: string[];
       baseBranch?: string | null;
@@ -435,6 +506,10 @@ export async function createServer(config: AppConfig, opts: { startBackground?: 
       wizardStep?: number;
       status?: TaskStatus;
     };
+    // Same rule as /move: a new task cannot start in a pipeline-owned stage (would skip review/merge gate).
+    if (body.status !== undefined && !USER_MOVE_STATUSES.includes(body.status)) {
+      throw badRequest(`Tasks can only be created as ${USER_MOVE_STATUSES.join(" or ")} (got "${String(body.status)}")`);
+    }
     return tasks.create({ ...body, projectId: id, createdBy: req.authUser!.id });
   });
 
@@ -449,7 +524,14 @@ export async function createServer(config: AppConfig, opts: { startBackground?: 
     const { id } = req.params as { id: string };
     const task = await tasks.get(id);
     await auth.requireProjectRole(req.authUser!, task.projectId, "contributor");
-    return tasks.update(id, req.body as Record<string, unknown>, req.authUser!.username);
+    // Only user-editable fields: status/paused have dedicated endpoints, and branch, worktree and merge
+    // fields are owned by the pipeline (a client-set worktreePath would redirect agent writes on the host).
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const patch: Record<string, unknown> = {};
+    for (const key of USER_EDITABLE_TASK_FIELDS) {
+      if (body[key] !== undefined) patch[key] = body[key];
+    }
+    return tasks.update(id, patch, req.authUser!.username);
   });
 
   app.delete("/api/v1/tasks/:id", async (req) => {
@@ -465,6 +547,7 @@ export async function createServer(config: AppConfig, opts: { startBackground?: 
     const { id } = req.params as { id: string };
     const task = await tasks.get(id);
     await auth.requireProjectRole(req.authUser!, task.projectId, "contributor");
+    requireDraft(task);
     await tasks.clearSubtasks(id);
     return tasks.get(id);
   });
@@ -495,6 +578,7 @@ export async function createServer(config: AppConfig, opts: { startBackground?: 
     const { id } = req.params as { id: string };
     const task = await tasks.get(id);
     await auth.requireProjectRole(req.authUser!, task.projectId, "contributor");
+    requireDraft(task);
     const { message } = (req.body as { message?: string }) ?? {};
     return wizard.grillChat(id, message);
   });
@@ -503,6 +587,7 @@ export async function createServer(config: AppConfig, opts: { startBackground?: 
     const { id } = req.params as { id: string };
     const task = await tasks.get(id);
     await auth.requireProjectRole(req.authUser!, task.projectId, "contributor");
+    requireDraft(task);
     return wizard.finalizeGrill(id);
   });
 
@@ -510,6 +595,7 @@ export async function createServer(config: AppConfig, opts: { startBackground?: 
     const { id } = req.params as { id: string };
     const task = await tasks.get(id);
     await auth.requireProjectRole(req.authUser!, task.projectId, "contributor");
+    requireDraft(task);
     return wizard.generateSpec(id);
   });
 
@@ -517,6 +603,7 @@ export async function createServer(config: AppConfig, opts: { startBackground?: 
     const { id } = req.params as { id: string };
     const task = await tasks.get(id);
     await auth.requireProjectRole(req.authUser!, task.projectId, "contributor");
+    requireDraft(task);
     return wizard.generateTickets(id);
   });
 
@@ -526,8 +613,9 @@ export async function createServer(config: AppConfig, opts: { startBackground?: 
     const task = await tasks.get(id);
     await auth.requireProjectRole(req.authUser!, task.projectId, "contributor");
     const { status } = req.body as { status: TaskStatus };
-    const validStatuses: TaskStatus[] = ["new", "todo", "in_progress", "review", "completed", "retro", "done", "cancelled"];
-    if (!status || !validStatuses.includes(status)) throw badRequest(`Invalid task status: "${String(status)}"`);
+    if (!status || !USER_MOVE_STATUSES.includes(status)) {
+      throw badRequest(`Tasks can only be moved to ${USER_MOVE_STATUSES.join(" or ")} (got "${String(status)}")`);
+    }
     return tasks.update(id, { status, paused: false }, req.authUser!.username);
   });
 
@@ -570,7 +658,7 @@ export async function createServer(config: AppConfig, opts: { startBackground?: 
 
   // --- Dashboards, Sandbox, Runs (Trajectory) & Skills ---
   app.get("/api/v1/sandbox/status", async () => {
-    return detectSandbox(undefined, { cacheDir: resolve(config.dataDir, "sandbox-bin") });
+    return detectSandbox(sandboxConfig, { cacheDir: sandboxCacheDir });
   });
 
   app.get("/api/v1/runs", async (req) => {
@@ -700,7 +788,9 @@ export async function createServer(config: AppConfig, opts: { startBackground?: 
   // --- SSE (ACL-filtered per user) ---
   app.get("/api/v1/events", async (req, reply) => {
     const user = req.authUser!;
-    const allowed = await auth.accessibleProjectIds(user);
+    let allowed = await auth.accessibleProjectIds(user);
+    const sessionId = req.isApiKey ? null : (req.cookies[SESSION_COOKIE] ?? null);
+    const bearer = req.isApiKey ? (req.headers.authorization ?? "").slice(7).trim() : null;
 
     reply.hijack();
     reply.raw.writeHead(200, {
@@ -712,6 +802,7 @@ export async function createServer(config: AppConfig, opts: { startBackground?: 
 
     let closed = false;
     let ping: ReturnType<typeof setInterval> | null = null;
+    let recheck: ReturnType<typeof setInterval> | null = null;
     let unsub: (() => void) | null = null;
 
     const cleanup = () => {
@@ -720,6 +811,10 @@ export async function createServer(config: AppConfig, opts: { startBackground?: 
       if (ping) {
         clearInterval(ping);
         ping = null;
+      }
+      if (recheck) {
+        clearInterval(recheck);
+        recheck = null;
       }
       unsub?.();
       unsub = null;
@@ -747,6 +842,28 @@ export async function createServer(config: AppConfig, opts: { startBackground?: 
     ping = setInterval(() => {
       safeWrite(`: ping\n\n`);
     }, 25_000);
+
+    // The stream outlives the request: re-check the session and project ACL so logout, disabled users
+    // and revoked memberships stop receiving events within seconds instead of at reconnect.
+    recheck = setInterval(() => {
+      void (async () => {
+        try {
+          const current = sessionId
+            ? (await auth.getSession(sessionId))?.user ?? null
+            : bearer
+              ? await auth.authenticateApiKey(bearer)
+              : null;
+          if (!current) {
+            cleanup();
+            reply.raw.end();
+            return;
+          }
+          allowed = await auth.accessibleProjectIds(current);
+        } catch {
+          /* keep the previous ACL on transient DB errors */
+        }
+      })();
+    }, SSE_ACL_RECHECK_MS);
 
     req.raw.on("close", cleanup);
     reply.raw.on("close", cleanup);

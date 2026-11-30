@@ -213,13 +213,13 @@
     <h1>{i18n.t("knowledge.title")} {project ? `— ${project.name}` : ""}</h1>
     <div class="tabs" role="tablist" aria-label="Knowledge sections">
       <button role="tab" aria-selected={tab === "glossary"} class:active={tab === "glossary"} onclick={() => (tab = "glossary")}><Icon name="book" size={14} /> {i18n.t("nav.glossary")}</button>
-      <button role="tab" aria-selected={tab === "adrs"} class:active={tab === "adrs"} onclick={() => (tab = "adrs")}><Icon name="adr" size={14} /> {i18n.t("nav.adrs")} (<span class="tabular">{adrs.length}</span>)</button>
-      <button role="tab" aria-selected={tab === "retros"} class:active={tab === "retros"} onclick={() => (tab = "retros")}><Icon name="retro" size={14} /> {i18n.t("nav.retros")} (<span class="tabular">{retros.length}</span>)</button>
+      <button role="tab" aria-selected={tab === "adrs"} class:active={tab === "adrs"} onclick={() => (tab = "adrs")}><Icon name="adr" size={14} /> {i18n.t("nav.adrs")} <span class="badge tabular">{adrs.length}</span></button>
+      <button role="tab" aria-selected={tab === "retros"} class:active={tab === "retros"} onclick={() => (tab = "retros")}><Icon name="retro" size={14} /> {i18n.t("nav.retros")} <span class="badge tabular">{retros.length}</span></button>
     </div>
   </header>
 
   {#if error}
-    <div class="error-banner" role="alert"><Icon name="alert" size={15} /> <span>{error}</span></div>
+    <div class="error-banner" role="alert"><Icon name="alert" size={14} /> <span>{error}</span></div>
   {/if}
 
   {#if tab === "glossary"}
@@ -228,7 +228,7 @@
         <span class="search-ico" aria-hidden="true"><Icon name="search" size={14} /></span>
         <input type="text" bind:value={search} aria-label="Filter glossary" placeholder="Filter glossary terms, aliases, or definitions…" />
       </div>
-      <button class="primary" onclick={() => openCreateTerm()}><Icon name="plus" size={14} /> Add Term</button>
+      <button class="primary" onclick={() => openCreateTerm()}><Icon name="plus" size={14} /> {i18n.t("knowledge.addTerm")}</button>
     </div>
 
     <div class="grid-2">
@@ -285,7 +285,7 @@
     {:else}
       <div class="section-bar">
         <h2 style="margin:0;font-size:var(--text-lg);">Architectural Decision Records (<span class="tabular">{adrs.length}</span>)</h2>
-        <button class="primary" onclick={openCreateAdr}><Icon name="plus" size={14} /> Record ADR</button>
+        <button class="primary" onclick={openCreateAdr}><Icon name="plus" size={14} /> {i18n.t("knowledge.recordAdr")}</button>
       </div>
 
       {#each adrs as a (a.id)}
@@ -388,7 +388,7 @@
         <button type="button" class="ghost icon-btn" onclick={() => (termModalOpen = false)} aria-label="Close"><Icon name="close" size={16} /></button>
       </div>
       <div class="modal-body form-col">
-        {#if error}<div class="error-banner" role="alert"><Icon name="alert" size={15} /> <span>{error}</span></div>{/if}
+        {#if error}<div class="error-banner" role="alert"><Icon name="alert" size={14} /> <span>{error}</span></div>{/if}
         {#if !editTermId}
           <label class="field">
             Scope
@@ -433,7 +433,7 @@
         <button type="button" class="ghost icon-btn" onclick={() => (adrModalOpen = false)} aria-label="Close"><Icon name="close" size={16} /></button>
       </div>
       <div class="modal-body form-col">
-        {#if error}<div class="error-banner" role="alert"><Icon name="alert" size={15} /> <span>{error}</span></div>{/if}
+        {#if error}<div class="error-banner" role="alert"><Icon name="alert" size={14} /> <span>{error}</span></div>{/if}
         <div class="grid-2">
           <label class="field">Title * <input type="text" bind:value={adrTitle} required placeholder="e.g. Use PGlite for local embedded persistence" /></label>
           <label class="field">
@@ -471,6 +471,13 @@
   .search-field input { padding-left: 32px; }
   .adr-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
   .row-actions { display: flex; gap: 6px; align-items: center; flex-shrink: 0; }
+  /* Glossary rows: Edit/Delete appear on hover or keyboard focus (pointer devices), so a long list is not
+     a column of red Delete buttons. Touch devices keep them visible. */
+  @media (hover: hover) and (pointer: fine) {
+    .item-row .row-actions { opacity: 0; transition: opacity var(--t-fast); }
+    .item-row:hover .row-actions,
+    .item-row:focus-within .row-actions { opacity: 1; }
+  }
   .card-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }
   .tabs { display: flex; gap: 6px; }
   .tabs button.active { background: var(--accent-soft); border-color: var(--accent-line); color: var(--accent); }
@@ -482,7 +489,7 @@
   .def :global(p:first-child) { margin-top: 0; }
   .def :global(p:last-child) { margin-bottom: 0; }
   .adr-sec { margin-top: 10px; }
-  .adr-lbl { font-size: var(--text-xs); font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; color: var(--ink-2); margin-bottom: 2px; }
+  .adr-lbl { font-size: var(--text-xs); font-weight: 600; color: var(--ink-2); margin-bottom: 2px; }
   .adr-sec :global(.md-body p:first-child) { margin-top: 0; }
   .adr-sec :global(.md-body p:last-child) { margin-bottom: 0; }
   .muted { font-size: var(--text-xs); color: var(--ink-2); }

@@ -90,6 +90,50 @@ interface StreamDelta {
  * Supports delta.content, delta.reasoning_content, inline <think> tags, incremental tool_calls,
  * idle watchdog, total watchdog, and external AbortSignal.
  */
+/**
+ * Splits streamed content into reasoning (inside `<think>…</think>`) and answer text. Tags can arrive split
+ * across chunks (`"<thi"` + `"nk>"`), so a trailing partial tag is held back until the next chunk decides it.
+ */
+export class ThinkTagSplitter {
+  private inThink = false;
+  private pending = "";
+
+  push(chunk: string): Array<{ kind: "content" | "reasoning"; text: string }> {
+    const out: Array<{ kind: "content" | "reasoning"; text: string }> = [];
+    let text = this.pending + chunk;
+    this.pending = "";
+    for (;;) {
+      const tag = this.inThink ? "</think>" : "<think>";
+      const kind = this.inThink ? "reasoning" : "content";
+      const at = text.indexOf(tag);
+      if (at >= 0) {
+        if (at > 0) out.push({ kind, text: text.slice(0, at) });
+        this.inThink = !this.inThink;
+        text = text.slice(at + tag.length);
+        continue;
+      }
+      // Hold back the longest suffix that could be the start of the tag.
+      let keep = 0;
+      for (let n = Math.min(tag.length - 1, text.length); n > 0; n--) {
+        if (tag.startsWith(text.slice(text.length - n))) {
+          keep = n;
+          break;
+        }
+      }
+      const emitText = text.slice(0, text.length - keep);
+      if (emitText) out.push({ kind, text: emitText });
+      this.pending = text.slice(text.length - keep);
+      return out;
+    }
+  }
+
+  flush(): Array<{ kind: "content" | "reasoning"; text: string }> {
+    const text = this.pending;
+    this.pending = "";
+    return text ? [{ kind: this.inThink ? "reasoning" : "content", text }] : [];
+  }
+}
+
 export async function streamChatCompletion(opts: {
   baseUrl: string;
   apiKey?: string | null;
@@ -164,7 +208,7 @@ export async function streamChatCompletion(opts: {
     const toolMap = new Map<number, ToolCall>();
 
     // Fallback parser for models that emit <think>...</think> inside content
-    let inThinkTag = false;
+    const think = new ThinkTagSplitter();
 
     const emit = (kind: "content" | "reasoning" | "tool_call", delta: string) => {
       if (!delta) return;
@@ -177,6 +221,12 @@ export async function streamChatCompletion(opts: {
         kind,
         delta,
       });
+    };
+
+    const route = (part: { kind: "content" | "reasoning"; text: string }) => {
+      if (part.kind === "reasoning") reasoning += part.text;
+      else content += part.text;
+      emit(part.kind, part.text);
     };
 
     const processLine = (rawLine: string) => {
@@ -218,34 +268,7 @@ export async function streamChatCompletion(opts: {
       }
 
       if (delta.content) {
-        let chunk = delta.content;
-        if (chunk.includes("<think>")) {
-          const [before, after] = chunk.split("<think>");
-          if (before) {
-            content += before;
-            emit("content", before);
-          }
-          inThinkTag = true;
-          chunk = after ?? "";
-        }
-        if (inThinkTag && chunk.includes("</think>")) {
-          const [rPart, cPart] = chunk.split("</think>");
-          if (rPart) {
-            reasoning += rPart;
-            emit("reasoning", rPart);
-          }
-          inThinkTag = false;
-          chunk = cPart ?? "";
-        }
-        if (chunk) {
-          if (inThinkTag) {
-            reasoning += chunk;
-            emit("reasoning", chunk);
-          } else {
-            content += chunk;
-            emit("content", chunk);
-          }
-        }
+        for (const part of think.push(delta.content)) route(part);
       }
 
       if (delta.tool_calls?.length) {
@@ -285,6 +308,7 @@ export async function streamChatCompletion(opts: {
     }
     buffer += decoder.decode();
     if (buffer.trim()) processLine(buffer);
+    for (const part of think.flush()) route(part);
 
     const durationMs = Math.max(1, Date.now() - started);
     if (!promptTokens) promptTokens = estimateTokens(messages);

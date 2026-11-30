@@ -2,11 +2,13 @@ import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, unlin
 import { basename, isAbsolute, relative, resolve } from "node:path";
 import type { Db } from "@pforge/db";
 import { LLM_PRIORITY, type ChatMessage, type LlmService, type ToolDef } from "@pforge/llm";
-import { newId } from "@pforge/shared";
+import { logger, newId, type SandboxConfig } from "@pforge/shared";
 import type { EventBus } from "./events.ts";
 import { commitAll, runGit } from "./git.ts";
 import type { AdrStatus, KnowledgeService } from "./knowledge.ts";
 import { runInSandbox } from "./sandbox.ts";
+
+const log = logger("agent");
 
 export interface AgentRunInput {
   db: Db;
@@ -27,6 +29,7 @@ export interface AgentRunInput {
   readDocs?: () => Promise<string>;
   maxSteps?: number;
   signal?: AbortSignal;
+  sandboxConfig?: SandboxConfig;
 }
 
 export interface AgentRunResult {
@@ -232,14 +235,13 @@ function buildTools(allowWrite: boolean, hasKnowledge = false): ToolDef[] {
           function: {
             name: "glossary_upsert",
             description:
-              "Create or update a domain term in Private Forge's Knowledge Base database (project glossary by default, or global). Use this instead of writing a GLOSSARY.md file.",
+              "Create or update a domain term in this project's glossary in Private Forge's Knowledge Base database. Use this instead of writing a GLOSSARY.md file.",
             parameters: {
               type: "object",
               properties: {
                 term: { type: "string", description: "Canonical domain term name" },
                 definition: { type: "string", description: "Clear, domain-level definition" },
                 aliases: { type: "array", items: { type: "string" }, description: "Optional synonyms/aliases" },
-                scope: { type: "string", enum: ["project", "global"], description: "Target scope (default 'project')" },
               },
               required: ["term", "definition"],
             },
@@ -268,6 +270,27 @@ function buildTools(allowWrite: boolean, hasKnowledge = false): ToolDef[] {
     }
   }
   return base;
+}
+
+/** Tools the interactive wizard may use: read the repo and docs, record glossary terms and ADRs. Never writes files. */
+const WIZARD_TOOL_NAMES = new Set(["list_files", "read_file", "grep", "docs_read", "glossary_upsert", "adr_create"]);
+
+export function buildWizardTools(): ToolDef[] {
+  return buildTools(true, true).filter((t) => WIZARD_TOOL_NAMES.has(t.function.name));
+}
+
+export async function executeWizardTool(
+  name: string,
+  args: Record<string, unknown>,
+  ctx: { workDir: string; dataDir: string; projectId: string; knowledge: KnowledgeService; readDocs?: () => Promise<string> },
+): Promise<string> {
+  if (!WIZARD_TOOL_NAMES.has(name)) return `ERROR: tool "${name}" is not available in the wizard`;
+  try {
+    const out = await executeTool(name, args, { ...ctx, allowWrite: true });
+    return out.length > 12_000 ? `${out.slice(0, 12_000)}\n… (output truncated)` : out;
+  } catch (err) {
+    return `ERROR: ${err instanceof Error ? err.message : String(err)}`;
+  }
 }
 
 function isTempDebugFile(relPath: string): boolean {
@@ -472,6 +495,7 @@ export async function runAgent(input: AgentRunInput): Promise<AgentRunResult> {
             allowWrite: input.allowWrite,
             readDocs: input.readDocs,
             signal: input.signal,
+            sandboxConfig: input.sandboxConfig,
           });
         } catch (err) {
           output = `ERROR: ${err instanceof Error ? err.message : String(err)}`;
@@ -527,6 +551,7 @@ async function executeTool(
     allowWrite: boolean;
     readDocs?: () => Promise<string>;
     signal?: AbortSignal;
+    sandboxConfig?: SandboxConfig;
   },
 ): Promise<string> {
   const { workDir, allowWrite, readDocs } = ctx;
@@ -593,8 +618,14 @@ async function executeTool(
       if (!existsSync(full)) return "ERROR: file not found";
       const cur = readFileSync(full, "utf8");
       const target = String(args.target ?? "");
-      if (!target || !cur.includes(target)) return "ERROR: target text not found in file";
-      writeFileSync(full, cur.replace(target, String(args.replacement ?? "")), "utf8");
+      if (!target) return "ERROR: target text not found in file";
+      const at = cur.indexOf(target);
+      if (at < 0) return "ERROR: target text not found in file";
+      if (cur.indexOf(target, at + target.length) >= 0) {
+        return "ERROR: target text matches more than once; include more surrounding lines so it is unique";
+      }
+      // Slice instead of String.replace: a string replacement would expand `$&`, `$'`, `$$` in the new code.
+      writeFileSync(full, cur.slice(0, at) + String(args.replacement ?? "") + cur.slice(at + target.length), "utf8");
       return `Edited ${args.path}`;
     }
     case "delete_file": {
@@ -636,10 +667,12 @@ async function executeTool(
     }
     case "glossary_upsert": {
       if (!allowWrite || !ctx.knowledge) return "ERROR: glossary_upsert is not available in this stage";
-      const scope = args.scope === "global" ? "global" : "project";
+      // Agents read untrusted repo content, so they may only write their own project's glossary;
+      // global terms reach every project's prompts and are admin-only.
+      const scope = "project";
       const aliases = Array.isArray(args.aliases) ? args.aliases.map((a) => String(a).trim()).filter(Boolean) : undefined;
       const res = await ctx.knowledge.upsertGlossaryTerm({
-        projectId: scope === "global" ? null : ctx.projectId,
+        projectId: ctx.projectId,
         term: String(args.term ?? ""),
         definition: String(args.definition ?? ""),
         aliases,
@@ -676,12 +709,15 @@ async function executeTool(
         args: shellArgs,
         timeoutMs: 120_000,
         readOnly: !allowWrite,
-        allowNetwork: allowWrite,
+        config: ctx.sandboxConfig,
+        // Read-only stages never get network; write stages follow SANDBOX_ALLOW_NETWORK.
+        allowNetwork: allowWrite ? undefined : false,
         trustedRepoRoot: ctx.trustedRepoRoot,
         cacheDir: resolve(ctx.dataDir, "sandbox-bin"),
         signal: ctx.signal,
       });
       const combined = [res.stdout, res.stderr].filter(Boolean).join("\n");
+      if (!res.sandboxed) log.warn("agent command ran without OS sandbox", { backend: res.backend, cwd: workDir });
       if (res.code !== 0) {
         return `EXIT ${res.code} (sandbox=${res.backend}):\n${combined}`;
       }

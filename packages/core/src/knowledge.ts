@@ -1,5 +1,5 @@
 import { asJson, type Db, iso, json } from "@pforge/db";
-import { badRequest, newId, notFound } from "@pforge/shared";
+import { badRequest, conflict, newId, notFound } from "@pforge/shared";
 import type { EventBus } from "./events.ts";
 
 export interface GlossaryTerm {
@@ -51,6 +51,19 @@ export interface Retrospective {
   updatedAt: string;
 }
 
+function toGlossaryTerm(r: Record<string, unknown>): GlossaryTerm {
+  return {
+    id: String(r.id),
+    projectId: (r.project_id as string | null) ?? null,
+    term: String(r.term),
+    definition: String(r.definition),
+    aliases: Array.isArray(r.aliases) ? (r.aliases as string[]) : [],
+    updatedBy: (r.updated_by as string | null) ?? null,
+    createdAt: iso(r.created_at),
+    updatedAt: iso(r.updated_at),
+  };
+}
+
 export class KnowledgeService {
   constructor(
     private db: Db,
@@ -73,16 +86,7 @@ export class KnowledgeService {
               `select * from glossary_terms where project_id = $1 order by lower(term) asc`,
               [projectId],
             );
-    return rows.map((r) => ({
-      id: String(r.id),
-      projectId: (r.project_id as string | null) ?? null,
-      term: String(r.term),
-      definition: String(r.definition),
-      aliases: Array.isArray(r.aliases) ? (r.aliases as string[]) : [],
-      updatedBy: (r.updated_by as string | null) ?? null,
-      createdAt: iso(r.created_at),
-      updatedAt: iso(r.updated_at),
-    }));
+    return rows.map(toGlossaryTerm);
   }
 
   async createGlossaryTerm(input: {
@@ -94,6 +98,10 @@ export class KnowledgeService {
   }): Promise<GlossaryTerm> {
     if (!input.term?.trim() || !input.definition?.trim()) {
       throw badRequest("Term and definition are required");
+    }
+    // One term per scope (case-insensitive): duplicates would inject conflicting definitions into prompts.
+    if (await this.findTermId(input.projectId, input.term)) {
+      throw conflict(`Glossary term "${input.term.trim()}" already exists in this scope; edit it instead`);
     }
     const id = newId("gls");
     await this.db.query(
@@ -117,19 +125,10 @@ export class KnowledgeService {
     if (!input.term?.trim() || !input.definition?.trim()) {
       throw badRequest("Term and definition are required");
     }
-    const existing =
-      input.projectId === null
-        ? await this.db.one<{ id: string }>(
-            `select id from glossary_terms where project_id is null and lower(term) = lower($1)`,
-            [input.term.trim()],
-          )
-        : await this.db.one<{ id: string }>(
-            `select id from glossary_terms where project_id = $1 and lower(term) = lower($2)`,
-            [input.projectId, input.term.trim()],
-          );
-    if (existing) {
+    const existingId = await this.findTermId(input.projectId, input.term);
+    if (existingId) {
       const updated = await this.updateGlossaryTerm(
-        existing.id,
+        existingId,
         { term: input.term.trim(), definition: input.definition.trim(), aliases: input.aliases },
         input.userId,
       );
@@ -139,6 +138,20 @@ export class KnowledgeService {
     return { term: created, action: "created" };
   }
 
+  private async findTermId(projectId: string | null, term: string): Promise<string | null> {
+    const row =
+      projectId === null
+        ? await this.db.one<{ id: string }>(
+            `select id from glossary_terms where project_id is null and lower(term) = lower($1)`,
+            [term.trim()],
+          )
+        : await this.db.one<{ id: string }>(
+            `select id from glossary_terms where project_id = $1 and lower(term) = lower($2)`,
+            [projectId, term.trim()],
+          );
+    return row?.id ?? null;
+  }
+
   async updateGlossaryTerm(
     id: string,
     patch: Partial<{ term: string; definition: string; aliases: string[] }>,
@@ -146,6 +159,11 @@ export class KnowledgeService {
   ): Promise<GlossaryTerm> {
     const cur = await this.db.one<Record<string, unknown>>(`select * from glossary_terms where id = $1`, [id]);
     if (!cur) throw notFound("Glossary term not found");
+    if (patch.term?.trim()) {
+      const clash = await this.findTermId((cur.project_id as string | null) ?? null, patch.term);
+      if (clash && clash !== id) throw conflict(`Glossary term "${patch.term.trim()}" already exists in this scope`);
+    }
+    if (patch.aliases !== undefined && !Array.isArray(patch.aliases)) throw badRequest("aliases must be an array of strings");
     await this.db.query(
       `update glossary_terms set term = $2, definition = $3, aliases = $4, updated_by = $5, updated_at = now() where id = $1`,
       [
@@ -156,34 +174,15 @@ export class KnowledgeService {
         userId ?? null,
       ],
     );
-    const updated = (await this.db.one<Record<string, unknown>>(`select * from glossary_terms where id = $1`, [id]))!;
-    const projectId = (updated.project_id as string | null) ?? null;
-    this.events.emit({ type: "knowledge.updated", projectId: projectId ?? undefined, data: { kind: "glossary" } });
-    return {
-      id: String(updated.id),
-      projectId,
-      term: String(updated.term),
-      definition: String(updated.definition),
-      aliases: Array.isArray(updated.aliases) ? (updated.aliases as string[]) : [],
-      updatedBy: (updated.updated_by as string | null) ?? null,
-      createdAt: iso(updated.created_at),
-      updatedAt: iso(updated.updated_at),
-    };
+    const updated = await this.getGlossaryTerm(id);
+    this.events.emit({ type: "knowledge.updated", projectId: updated.projectId ?? undefined, data: { kind: "glossary" } });
+    return updated;
   }
 
   async getGlossaryTerm(id: string): Promise<GlossaryTerm> {
     const r = await this.db.one<Record<string, unknown>>(`select * from glossary_terms where id = $1`, [id]);
     if (!r) throw notFound("Glossary term not found");
-    return {
-      id: String(r.id),
-      projectId: (r.project_id as string | null) ?? null,
-      term: String(r.term),
-      definition: String(r.definition),
-      aliases: Array.isArray(r.aliases) ? (r.aliases as string[]) : [],
-      updatedBy: (r.updated_by as string | null) ?? null,
-      createdAt: iso(r.created_at),
-      updatedAt: iso(r.updated_at),
-    };
+    return toGlossaryTerm(r);
   }
 
   async deleteGlossaryTerm(id: string): Promise<void> {

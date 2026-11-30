@@ -43,23 +43,37 @@ export class SkillRegistry {
     this.reload();
   }
 
+  /**
+   * Loads `<skillsDir>/<name>/SKILL.md` and, one level deeper, `<skillsDir>/<category>/<name>/SKILL.md`,
+   * so SKILLS_DIR can point straight at an upstream checkout that groups skills by category
+   * (e.g. mattpocock/skills: `skills/engineering/tdd/SKILL.md`). A flat skill wins over a nested one.
+   */
   reload(): void {
     this.cache.clear();
     if (!existsSync(this.skillsDir)) return;
+    const nested: Array<{ dir: string; dirName: string }> = [];
     for (const entry of readdirSync(this.skillsDir, { withFileTypes: true })) {
-      if (!entry.isDirectory()) continue;
-      const file = resolve(this.skillsDir, entry.name, "SKILL.md");
-      if (!existsSync(file)) continue;
-      const raw = readFileSync(file, "utf8");
-      const { meta, body } = parseFrontmatter(raw);
-      const name = meta.name || entry.name;
-      this.cache.set(name, {
-        name,
-        description: meta.description || "",
-        body,
-        path: file,
-      });
+      if (!entry.isDirectory() || entry.name.startsWith(".")) continue;
+      const dir = resolve(this.skillsDir, entry.name);
+      if (existsSync(resolve(dir, "SKILL.md"))) {
+        this.load(dir, entry.name);
+        continue;
+      }
+      for (const sub of readdirSync(dir, { withFileTypes: true })) {
+        if (sub.isDirectory() && existsSync(resolve(dir, sub.name, "SKILL.md"))) {
+          nested.push({ dir: resolve(dir, sub.name), dirName: sub.name });
+        }
+      }
     }
+    for (const n of nested) this.load(n.dir, n.dirName, false);
+  }
+
+  private load(dir: string, dirName: string, overwrite = true): void {
+    const file = resolve(dir, "SKILL.md");
+    const { meta, body } = parseFrontmatter(readFileSync(file, "utf8"));
+    const name = meta.name || dirName;
+    if (!overwrite && this.cache.has(name)) return;
+    this.cache.set(name, { name, description: meta.description || "", body, path: file });
   }
 
   list(): LoadedSkill[] {

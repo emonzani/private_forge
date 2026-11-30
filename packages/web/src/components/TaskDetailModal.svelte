@@ -4,6 +4,7 @@
   import { api } from "../lib/api.ts";
   import { renderMarkdown } from "../lib/markdown.ts";
   import { modalDialog } from "../lib/modal.ts";
+  import { i18n } from "../lib/i18n.svelte.ts";
   import type { Task, TaskChatMessage } from "../lib/types.ts";
 
   let {
@@ -98,7 +99,7 @@
   }
 
   async function deleteTask() {
-    if (!task || !confirm(`Delete ${task.code}?`)) return;
+    if (!task || !confirm(i18n.t("task.confirmDelete", { code: task.code }))) return;
     busy = true;
     error = "";
     try {
@@ -117,11 +118,11 @@
   class="modal-backdrop"
   role="dialog"
   aria-modal="true"
-  aria-label="Task Inspector"
+  aria-label={i18n.t("task.inspector")}
   use:modalDialog={{
     onClose,
     isDirty: () => editing || Boolean(changeFeedback.trim()),
-    confirmMessage: "Discard unsaved edits in Task Inspector?",
+    confirmMessage: i18n.t("task.confirmDiscard"),
   }}
 >
   <div class="modal-panel">
@@ -130,8 +131,9 @@
         {#if task}
           <div class="meta-badges">
             <span class="badge accent">{task.code}</span>
-            <span class="badge">{task.status}</span>
-            {#if task.paused}<span class="badge warn">Paused</span>{/if}
+            <span class="badge">{i18n.t(`type.${task.type}`)}</span>
+            <span class="badge">{i18n.t(`col.${task.status}`)}</span>
+            {#if task.paused}<span class="badge warn">{i18n.t("common.paused")}</span>{/if}
             {#if task.featureBranch}<span class="badge info"
                 >{task.featureBranch}</span
               >{/if}
@@ -139,11 +141,11 @@
           <h2 class="task-heading">{task.title}</h2>
         {:else}
           <div class="loading-state compact-loading">
-            <span class="spinner" aria-hidden="true"></span> Loading…
+            <span class="spinner" aria-hidden="true"></span> {i18n.t("common.loading")}
           </div>
         {/if}
       </div>
-      <button class="ghost icon-btn" onclick={onClose} aria-label="Close"
+      <button class="ghost icon-btn" onclick={onClose} aria-label={i18n.t("action.close")}
         ><Icon name="close" size={16} /></button
       >
     </div>
@@ -153,55 +155,48 @@
           class="error-banner mb-3"
           role="alert"
         >
-          <Icon name="alert" size={15} /> <span>{error}</span>
+          <Icon name="alert" size={14} /> <span>{error}</span>
         </div>{/if}
 
       {#if task}
         {#if task.status === "completed" && task.mergeStatus === "awaiting_human"}
           <div class="card banner-warn">
-            <strong>Merge Approval Required</strong>
-            <p style="margin:6px 0 10px;font-size:var(--text-sm);">
-              This task passed code review and is waiting for your approval to
-              merge, or you can send new instructions to return it to <code
-                >in_progress</code
-              >.
+            <strong>{i18n.t("task.mergeRequired")}</strong>
+            <p class="banner-text">
+              {i18n.t("task.mergeExplain")}
             </p>
-            <div style="display:flex;gap:8px;margin-bottom:10px;">
+            <div class="row-gap mb-2">
               <button
                 class="primary"
                 disabled={busy}
                 onclick={() =>
                   action(`/api/v1/tasks/${task!.id}/approve-merge`, {})}
               >
-                Approve & Merge
+                {i18n.t("task.approveMerge")}
               </button>
             </div>
-            <div style="display:flex;gap:8px;">
+            <div class="row-gap">
               <input
                 type="text"
                 bind:value={changeFeedback}
-                placeholder="New instructions to send back to In Progress…"
+                placeholder={i18n.t("task.feedbackPh")}
               />
               <button
                 disabled={busy || !changeFeedback.trim()}
                 onclick={() =>
                   action(`/api/v1/tasks/${task!.id}/request-changes`, {
                     feedback: changeFeedback,
-                  })}>Send Back</button
+                  })}>{i18n.t("task.sendBack")}</button
               >
             </div>
           </div>
         {/if}
 
         {#if task.reviewFeedback}
-          <div
-            class="card"
-            style="margin-bottom:var(--sp-3);border-color:var(--info-line);"
-          >
-            <div
-              style="font-size:var(--text-xs);font-weight:700;color:var(--info);margin-bottom:4px;"
-            >
-              Latest Review / Pipeline Note
+          <!-- A paused task's note explains why it stopped: show it as a warning, not as info. -->
+          <div class="card note" class:note-warn={task.paused}>
+            <div class="note-title">
+              {i18n.t("task.latestNote")}
             </div>
             <div class="md-body">
               {@html renderMarkdown(task.reviewFeedback)}
@@ -209,12 +204,12 @@
           </div>
         {/if}
 
-        <div class="tabs" role="tablist" aria-label="Task inspector sections">
+        <div class="tabs" role="tablist" aria-label={i18n.t("task.sectionsAria")}>
           <button
             role="tab"
             aria-selected={tab === "overview"}
             class:active={tab === "overview"}
-            onclick={() => (tab = "overview")}>Overview</button
+            onclick={() => (tab = "overview")}>{i18n.t("task.tab.overview")}</button
           >
           {#if !task.parentId}
             <button
@@ -222,9 +217,7 @@
               aria-selected={tab === "subtasks"}
               class:active={tab === "subtasks"}
               onclick={() => (tab = "subtasks")}
-              >Subtasks (<span class="tabular"
-                >{task.subtasks?.length ?? 0}</span
-              >)</button
+              >{i18n.t("task.tab.subtasks", { n: task.subtasks?.length ?? 0 })}</button
             >
           {/if}
           <button
@@ -232,75 +225,67 @@
             aria-selected={tab === "chat"}
             class:active={tab === "chat"}
             onclick={() => (tab = "chat")}
-            >Grill Chat (<span class="tabular">{chats.length}</span>)</button
+            >{i18n.t("task.tab.chat", { n: chats.length })}</button
           >
           <button
             role="tab"
             aria-selected={tab === "runs"}
             class:active={tab === "runs"}
             onclick={() => (tab = "runs")}
-            >Runs (<span class="tabular">{runs.length}</span>)</button
+            >{i18n.t("task.tab.runs", { n: runs.length })}</button
           >
         </div>
 
         {#if tab === "overview"}
           {#if editing}
-            <div style="display:flex;flex-direction:column;gap:12px;">
+            <div class="stack-3">
               <label class="field"
-                >Title <input type="text" bind:value={editTitle} /></label
+                >{i18n.t("task.fieldTitle")} <input type="text" bind:value={editTitle} /></label
               >
               <label class="field"
-                >Task (todo) <textarea
+                >{i18n.t("task.fieldTodo")} <textarea
                   rows="8"
                   class="mono"
                   bind:value={editTodo}></textarea></label
               >
               <label class="field"
-                >Specification <textarea
+                >{i18n.t("task.spec")} <textarea
                   rows="10"
                   class="mono"
                   bind:value={editSpec}></textarea></label
               >
-              <div style="display:flex;gap:8px;">
+              <div class="row-gap">
                 <button class="primary" disabled={busy} onclick={saveEdit}
-                  >Save Changes</button
+                  >{i18n.t("task.saveChanges")}</button
                 >
-                <button onclick={() => (editing = false)}>Cancel</button>
+                <button onclick={() => (editing = false)}>{i18n.t("action.cancel")}</button>
               </div>
             </div>
           {:else}
-            <div
-              style="display:flex;justify-content:flex-end;margin-bottom:8px;"
-            >
+            <div class="row-end mb-2">
               {#if task.status === "new" || task.parentId}
                 <button class="sm" onclick={() => (editing = true)}
-                  ><Icon name="edit" size={12} /> Edit</button
+                  ><Icon name="edit" size={12} /> {i18n.t("action.edit")}</button
                 >
               {/if}
             </div>
-            <h3
-              style="margin-top:0;font-size:var(--text-sm);color:var(--ink-2);"
-            >
-              Task Description (todo)
+            <h3 class="section-label first">
+              {i18n.t("task.description")}
             </h3>
             <div class="card md-body">
-              {@html renderMarkdown(task.todoMd || "_No description_")}
+              {@html renderMarkdown(task.todoMd || i18n.t("task.noDescription"))}
             </div>
             {#if task.specMd}
-              <h3
-                style="margin-top:var(--sp-4);font-size:var(--text-sm);color:var(--ink-2);"
-              >
-                Specification
+              <h3 class="section-label">
+                {i18n.t("task.spec")}
               </h3>
               <div class="card md-body">
                 {@html renderMarkdown(task.specMd)}
               </div>
             {/if}
             {#if task.acceptanceCriteria.length}
-              <h3
-                style="margin-top:var(--sp-4);font-size:var(--text-sm);color:var(--ink-2);"
-              >
-                Acceptance Criteria
+              <h3 class="section-label">
+                {i18n.t("task.acceptance")}
               </h3>
               <ul>
                 {#each task.acceptanceCriteria as ac}
@@ -310,49 +295,42 @@
             {/if}
           {/if}
         {:else if tab === "subtasks"}
-          <div style="display:flex;flex-direction:column;gap:8px;">
+          <div class="stack-2">
             {#each task.subtasks ?? [] as sub}
               <button class="sub-row" onclick={() => onSelectTask(sub.id)}>
                 <span><strong>{sub.code}</strong> — {sub.title}</span>
                 <span
                   class="badge"
                   class:ok={sub.status === "done"}
-                  class:info={sub.status === "in_progress"}>{sub.status}</span
+                  class:info={sub.status === "in_progress"}>{i18n.t(`col.${sub.status}`)}</span
                 >
               </button>
             {:else}
-              <div class="empty-state">No subtasks yet.</div>
+              <div class="empty-state">{i18n.t("task.noSubtasks")}</div>
             {/each}
           </div>
         {:else if tab === "chat"}
           {#each chats as m}
-            <div class="card" style="margin-bottom:8px;">
-              <div
-                style="font-size:var(--text-xs);font-weight:700;color:var(--ink-2);"
-              >
+            <div class="card mb-2">
+              <div class="chat-role">
                 {m.role}
               </div>
               <div class="md-body">{@html renderMarkdown(m.content)}</div>
             </div>
           {:else}
-            <div class="empty-state">No grill chat messages recorded.</div>
+            <div class="empty-state">{i18n.t("task.noChats")}</div>
           {/each}
         {:else if tab === "runs"}
           {#each runs as r}
-            <div
-              class="card"
-              style="margin-bottom:8px;display:flex;justify-content:space-between;align-items:center;"
-            >
+            <div class="card mb-2 run-row">
               <div>
                 <strong>{r.stage}</strong>
-                <div style="font-size:var(--text-xs);color:var(--ink-2);">
-                  Steps: {r.step_index} · {new Date(
+                <div class="meta-text">
+                  {i18n.t("task.steps", { n: r.step_index })} · {new Date(
                     r.started_at,
                   ).toLocaleString()}
                 </div>
-                {#if r.error}<div
-                    style="font-size:var(--text-xs);color:var(--danger);margin-top:4px;"
-                  >
+                {#if r.error}<div class="run-error">
                     {r.error}
                   </div>{/if}
               </div>
@@ -364,7 +342,7 @@
               >
             </div>
           {:else}
-            <div class="empty-state">No agent runs yet.</div>
+            <div class="empty-state">{i18n.t("task.noRuns")}</div>
           {/each}
         {/if}
       {/if}
@@ -372,7 +350,7 @@
 
     {#if task}
       <div class="modal-foot">
-        <div style="display:flex;gap:8px;">
+        <div class="row-gap">
           {#if task.status === "new" && !task.parentId}
             <button
               class="primary"
@@ -380,7 +358,7 @@
               onclick={() =>
                 action(`/api/v1/tasks/${task!.id}/move`, { status: "todo" })}
             >
-              <Icon name="play" size={14} /> Move to Todo (Start)
+              <Icon name="play" size={14} /> {i18n.t("task.moveStart")}
             </button>
           {/if}
           {#if !task.parentId && !["new", "done", "cancelled"].includes(task.status)}
@@ -389,30 +367,30 @@
                 class="primary"
                 disabled={busy}
                 onclick={() => action(`/api/v1/tasks/${task!.id}/resume`, {})}
-                ><Icon name="play" size={14} /> Resume</button
+                ><Icon name="play" size={14} /> {i18n.t("action.resume")}</button
               >
             {:else}
               <button
                 disabled={busy}
                 onclick={() => action(`/api/v1/tasks/${task!.id}/pause`, {})}
-                ><Icon name="pause" size={14} /> Pause</button
+                ><Icon name="pause" size={14} /> {i18n.t("action.pause")}</button
               >
             {/if}
             <button
               class="danger"
               disabled={busy}
               onclick={() => action(`/api/v1/tasks/${task!.id}/cancel`, {})}
-              ><Icon name="stop" size={14} /> Cancel Task</button
+              ><Icon name="stop" size={14} /> {i18n.t("task.cancelTask")}</button
             >
           {/if}
         </div>
-        <div style="display:flex;gap:8px;">
+        <div class="row-gap">
           {#if task.status === "new" || task.parentId}
             <button class="danger" onclick={deleteTask}
-              ><Icon name="trash" size={14} /> Delete</button
+              ><Icon name="trash" size={14} /> {i18n.t("action.delete")}</button
             >
           {/if}
-          <button onclick={onClose}>Close</button>
+          <button onclick={onClose}>{i18n.t("action.close")}</button>
         </div>
       </div>
     {/if}
@@ -420,6 +398,24 @@
 </div>
 
 <style>
+
+  /* Layout and text helpers (token-based, replaces inline styles). */
+  .row-gap { display: flex; gap: var(--sp-2); }
+  .row-end { display: flex; justify-content: flex-end; }
+  .stack-2 { display: flex; flex-direction: column; gap: var(--sp-2); }
+  .stack-3 { display: flex; flex-direction: column; gap: var(--sp-3); }
+  .mb-2 { margin-bottom: var(--sp-2); }
+  .banner-text { margin: var(--sp-1) 0 var(--sp-3); font-size: var(--text-sm); }
+  .note { margin-bottom: var(--sp-3); border-color: var(--info-line); }
+  .note-title { font-size: var(--text-xs); font-weight: 600; color: var(--info); margin-bottom: var(--sp-1); }
+  .note.note-warn { border-color: var(--warn-line); }
+  .note.note-warn .note-title { color: var(--warn); }
+  .section-label { margin: var(--sp-4) 0 var(--sp-2); font-size: var(--text-sm); font-weight: 600; color: var(--ink-2); }
+  .section-label.first { margin-top: 0; }
+  .chat-role { font-size: var(--text-xs); font-weight: 600; color: var(--ink-2); }
+  .run-row { display: flex; justify-content: space-between; align-items: center; gap: var(--sp-3); }
+  .meta-text { font-size: var(--text-xs); color: var(--ink-2); }
+  .run-error { font-size: var(--text-xs); color: var(--danger); margin-top: var(--sp-1); }
   .meta-badges {
     display: flex;
     align-items: center;

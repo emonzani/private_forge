@@ -315,6 +315,7 @@ export class LlmService {
       registry.inc("pforge_llm_tokens_total", "Total LLM tokens", { endpoint: row.name, type: "completion" }, result.usage.completionTokens);
       registry.set("pforge_llm_tokens_per_sec", "Last completion throughput tok/s", result.tokensPerSec, { endpoint: row.name });
 
+      // Logging must not turn a successful completion into an error (e.g. the task or run was deleted meanwhile).
       await this.db.query(
         `insert into llm_calls (id, endpoint_id, project_id, task_id, run_id, purpose, model, priority, wait_ms, duration_ms, prompt_tokens, completion_tokens, tokens_per_sec, status)
          values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,'ok')`,
@@ -333,7 +334,7 @@ export class LlmService {
           result.usage.completionTokens,
           result.tokensPerSec,
         ],
-      );
+      ).catch((err) => log.warn("failed to record LLM call", { err: String(err) }));
 
       return { ...result, waitMs };
     } catch (err) {

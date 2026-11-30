@@ -389,28 +389,39 @@
     </div>
   </header>
 
-  {#if error}<div class="error-banner" role="alert"><Icon name="alert" size={15} /> <span>{error}</span></div>{/if}
-  {#if okMsg}<div class="ok-banner" role="status"><Icon name="check" size={15} /> <span>{okMsg}</span></div>{/if}
+  {#if error}<div class="error-banner" role="alert"><Icon name="alert" size={14} /> <span>{error}</span></div>{/if}
+  {#if okMsg}<div class="ok-banner" role="status"><Icon name="check" size={14} /> <span>{okMsg}</span></div>{/if}
 
   {#if tab === "projects"}
     <div class="section-bar">
-      <h2 style="margin:0;font-size:var(--text-lg);">Projects (<span class="tabular">{projects.length}</span>)</h2>
-      <button class="primary" onclick={openCreateProject}><Icon name="plus" size={14} /> New Project</button>
+      <h2 class="h-title">Projects (<span class="tabular">{projects.length}</span>)</h2>
+      {#if user.role === "admin"}
+        <button class="primary" onclick={openCreateProject}><Icon name="plus" size={14} /> {i18n.t("action.newProject")}</button>
+      {/if}
     </div>
 
     {#each projects as p (p.id)}
       <div class="card row-item">
         <div>
-          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <div class="row-wrap">
             <span class="badge accent">{p.codePrefix}</span>
             <strong>{p.name}</strong>
             <span class="badge">{p.docSourceType === "folder" ? "Docs Folder" : "HiveVault"}</span>
             <span class="badge info">{p.mergePolicy.target} ({p.mergePolicy.approval})</span>
           </div>
-          <div class="muted" style="margin-top:4px;">
-            Dir: <code>{p.workingDir}</code> · Branch: <code>{p.mainBranch}</code> · Prefix: <code>{p.featurePrefix}</code>
-            {#if p.docSourceType === "folder"}· Docs: <code>{p.docsFolder}</code>{:else}· Hive: <code>{p.hiveConfig?.slug}</code>{/if}
-          </div>
+          <dl class="proj-meta">
+            <dt>Working dir</dt>
+            <dd title={p.workingDir}><code>{p.workingDir}</code></dd>
+            <dt>Branch</dt>
+            <dd><code>{p.mainBranch}</code> · prefix <code>{p.featurePrefix}</code></dd>
+            {#if p.docSourceType === "folder"}
+              <dt>Docs</dt>
+              <dd title={p.docsFolder ?? ""}><code>{p.docsFolder}</code></dd>
+            {:else}
+              <dt>HiveVault</dt>
+              <dd><code>{p.hiveConfig?.slug}</code></dd>
+            {/if}
+          </dl>
         </div>
         <div class="row-actions">
           <button class="sm" onclick={() => openEditProject(p)}><Icon name="edit" size={12} /> Edit</button>
@@ -422,19 +433,19 @@
     {/each}
 
     {#if projects.length > 0}
-      <div class="card form-col" style="margin-top:var(--sp-2);">
-        <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;">
-          <h3 style="margin:0;">Project ACL (Members)</h3>
-          <select bind:value={aclProjectId} onchange={() => load()} style="width:auto;">
+      <div class="card form-col mt-2">
+        <div class="row-between">
+          <h3 class="m-0">Project ACL (Members)</h3>
+          <select bind:value={aclProjectId} onchange={() => load()} class="w-auto">
             {#each projects as p}<option value={p.id}>{p.name} ({p.codePrefix})</option>{/each}
           </select>
         </div>
-        <form style="display:flex;gap:8px;flex-wrap:wrap;" onsubmit={assignMember}>
-          <select bind:value={aclUserId} style="flex:1;min-width:160px;">
+        <form class="row-wrap" onsubmit={assignMember}>
+          <select bind:value={aclUserId} class="grow">
             <option value="">Select user…</option>
             {#each users as u}<option value={u.id}>{u.displayName} (@{u.username})</option>{/each}
           </select>
-          <select bind:value={aclRole} style="width:auto;">
+          <select bind:value={aclRole} class="w-auto">
             <option value="viewer">viewer</option>
             <option value="contributor">contributor</option>
             <option value="maintainer">maintainer</option>
@@ -445,7 +456,7 @@
         {#each members as m}
           <div class="row-sub">
             <span><strong>{m.displayName}</strong> <span class="muted">@{m.username}</span></span>
-            <div style="display:flex;gap:8px;align-items:center;">
+            <div class="row-gap">
               <span class="badge">{m.role}</span>
               <button class="sm ghost" onclick={() => removeMember(m.userId)}>Remove</button>
             </div>
@@ -456,23 +467,23 @@
 
   {:else if tab === "llm"}
     <div class="section-bar">
-      <h2 style="margin:0;font-size:var(--text-lg);">LLM Servers (<span class="tabular">{endpoints.length}</span>)</h2>
+      <h2 class="h-title">LLM Servers (<span class="tabular">{endpoints.length}</span>)</h2>
       {#if user.role === "admin"}
-        <button class="primary" onclick={openCreateLlm}><Icon name="plus" size={14} /> Add LLM Server</button>
+        <button class="primary" onclick={openCreateLlm}><Icon name="plus" size={14} /> {i18n.t("settings.addLlm")}</button>
       {/if}
     </div>
 
     {#each endpoints as ep (ep.id)}
       <div class="card row-item">
         <div>
-          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <div class="row-wrap">
             <strong>{ep.name}</strong>
             <span class="badge">{ep.kind}</span>
             {#if ep.isDefault}<span class="badge accent">Default</span>{/if}
             {#if !ep.enabled}<span class="badge warn">Disabled</span>{/if}
             <span class="badge" class:ok={ep.lastStatus === "ok"} class:danger={ep.lastStatus === "error"}>{ep.lastStatus}</span>
           </div>
-          <div class="muted tabular" style="margin-top:4px;">
+          <div class="muted tabular mt-1">
             <code>{ep.baseUrl}</code> · Model: <code>{ep.modelId ?? "auto"}</code> ·
             Slots: <strong>{ep.detectedSlots}</strong>{ep.maxConcurrency ? ` (cap ${ep.maxConcurrency})` : ""} ·
             Reasoning: <code>{ep.reasoningEffort ?? "medium"}</code> ·
@@ -481,7 +492,7 @@
           </div>
         </div>
         <div class="row-actions">
-          <button class="sm" onclick={() => probeEndpoint(ep.id)}><Icon name="refresh" size={12} /> Probe</button>
+          <button class="sm" onclick={() => probeEndpoint(ep.id)}><Icon name="refresh" size={12} /> {i18n.t("action.probe")}</button>
           {#if user.role === "admin"}
             <button class="sm" onclick={() => openEditLlm(ep)}><Icon name="edit" size={12} /> Edit</button>
             <button class="sm danger" onclick={() => deleteLlm(ep)}><Icon name="trash" size={12} /> Delete</button>
@@ -494,13 +505,13 @@
 
   {:else if tab === "users" && user.role === "admin"}
     <div class="section-bar">
-      <h2 style="margin:0;font-size:var(--text-lg);">Users (<span class="tabular">{users.length}</span>)</h2>
-      <button class="primary" onclick={openCreateUser}><Icon name="plus" size={14} /> New User</button>
+      <h2 class="h-title">Users (<span class="tabular">{users.length}</span>)</h2>
+      <button class="primary" onclick={openCreateUser}><Icon name="plus" size={14} /> {i18n.t("settings.newUser")}</button>
     </div>
 
     {#each users as u (u.id)}
       <div class="card row-item">
-        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+        <div class="row-wrap">
           <strong>{u.displayName}</strong>
           <span class="muted">@{u.username}</span>
           <span class="badge" class:accent={u.role === "admin"}>{u.role}</span>
@@ -529,11 +540,11 @@
   >
     <form class="modal-panel" onsubmit={saveProject}>
       <div class="modal-head">
-        <h2 style="margin:0;font-size:var(--text-lg);">{editProjId ? "Edit Project" : "Create Project"}</h2>
+        <h2 class="h-title">{editProjId ? "Edit Project" : "Create Project"}</h2>
         <button type="button" class="ghost icon-btn" onclick={() => (projModalOpen = false)} aria-label="Close"><Icon name="close" size={16} /></button>
       </div>
       <div class="modal-body form-col">
-        {#if error}<div class="error-banner" role="alert"><Icon name="alert" size={15} /> <span>{error}</span></div>{/if}
+        {#if error}<div class="error-banner" role="alert"><Icon name="alert" size={14} /> <span>{error}</span></div>{/if}
         <div class="grid-3">
           <label class="field">Name * <input type="text" bind:value={pName} required /></label>
           <label class="field">
@@ -581,16 +592,16 @@
               {#each endpoints as ep}<option value={ep.id}>{ep.name} ({ep.baseUrl})</option>{/each}
             </select>
           </label>
-          <label style="display:flex;align-items:center;gap:8px;font-size:var(--text-sm);padding-top:18px;">
+          <label class="check-field">
             <input type="checkbox" bind:checked={pDeleteBranch} /> Delete feature branch after merge
           </label>
         </div>
 
         <div class="xor-box">
-          <div style="font-size:var(--text-xs);font-weight:700;color:var(--ink-2);margin-bottom:8px;">
+          <div class="sub-label">
             Documentation Source (exactly one required — XOR)
           </div>
-          <div style="display:flex;gap:16px;margin-bottom:10px;font-size:var(--text-sm);">
+          <div class="radio-row">
             <label><input type="radio" bind:group={pDocType} value="folder" /> Local Docs Folder</label>
             <label><input type="radio" bind:group={pDocType} value="hive" /> Company Brain HiveVault</label>
           </div>
@@ -607,7 +618,7 @@
       </div>
       <div class="modal-foot">
         <span></span>
-        <div style="display:flex;gap:8px;">
+        <div class="row-gap">
           <button type="button" onclick={() => (projModalOpen = false)}>Cancel</button>
           <button class="primary" type="submit" disabled={busy}>{editProjId ? "Save Changes" : "Create Project"}</button>
         </div>
@@ -628,13 +639,13 @@
       isDirty: () => !editLlmId && Boolean(lName.trim()),
     }}
   >
-    <form class="modal-panel" style="width:min(640px, 100%);" onsubmit={saveLlm}>
+    <form class="modal-panel w-640" onsubmit={saveLlm}>
       <div class="modal-head">
-        <h2 style="margin:0;font-size:var(--text-lg);">{editLlmId ? "Edit LLM Server" : "Add LLM Server"}</h2>
+        <h2 class="h-title">{editLlmId ? "Edit LLM Server" : "Add LLM Server"}</h2>
         <button type="button" class="ghost icon-btn" onclick={() => (llmModalOpen = false)} aria-label="Close"><Icon name="close" size={16} /></button>
       </div>
       <div class="modal-body form-col">
-        {#if error}<div class="error-banner" role="alert"><Icon name="alert" size={15} /> <span>{error}</span></div>{/if}
+        {#if error}<div class="error-banner" role="alert"><Icon name="alert" size={14} /> <span>{error}</span></div>{/if}
         <div class="grid-2">
           <label class="field">Name * <input type="text" bind:value={lName} required placeholder="e.g. Lab llama.cpp" /></label>
           <label class="field">
@@ -665,14 +676,14 @@
           <label class="field">Max Tokens <input type="number" min="256" step="256" bind:value={lMaxTokens} /></label>
           <label class="field">API Key {editLlmId ? "(leave blank to keep)" : "(optional)"} <input type="password" bind:value={lApiKey} /></label>
         </div>
-        <div style="display:flex;gap:18px;font-size:var(--text-sm);">
-          <label style="display:flex;align-items:center;gap:6px;"><input type="checkbox" bind:checked={lIsDefault} /> Default server</label>
-          <label style="display:flex;align-items:center;gap:6px;"><input type="checkbox" bind:checked={lEnabled} /> Enabled</label>
+        <div class="check-row">
+          <label class="check"><input type="checkbox" bind:checked={lIsDefault} /> Default server</label>
+          <label class="check"><input type="checkbox" bind:checked={lEnabled} /> Enabled</label>
         </div>
       </div>
       <div class="modal-foot">
         <span></span>
-        <div style="display:flex;gap:8px;">
+        <div class="row-gap">
           <button type="button" onclick={() => (llmModalOpen = false)}>Cancel</button>
           <button class="primary" type="submit" disabled={busy}>{editLlmId ? "Save Changes" : "Add Server"}</button>
         </div>
@@ -693,13 +704,13 @@
       isDirty: () => !editUserId && Boolean(uName.trim() || uPass.trim()),
     }}
   >
-    <form class="modal-panel" style="width:min(520px, 100%);" onsubmit={saveUser}>
+    <form class="modal-panel w-520" onsubmit={saveUser}>
       <div class="modal-head">
-        <h2 style="margin:0;font-size:var(--text-lg);">{editUserId ? `Edit User (@${uName})` : "Create User"}</h2>
+        <h2 class="h-title">{editUserId ? `Edit User (@${uName})` : "Create User"}</h2>
         <button type="button" class="ghost icon-btn" onclick={() => (userModalOpen = false)} aria-label="Close"><Icon name="close" size={16} /></button>
       </div>
       <div class="modal-body form-col">
-        {#if error}<div class="error-banner" role="alert"><Icon name="alert" size={15} /> <span>{error}</span></div>{/if}
+        {#if error}<div class="error-banner" role="alert"><Icon name="alert" size={14} /> <span>{error}</span></div>{/if}
         {#if !editUserId}
           <label class="field">Username * <input type="text" bind:value={uName} required /></label>
         {/if}
@@ -717,7 +728,7 @@
             </select>
           </label>
           {#if editUserId}
-            <label style="display:flex;align-items:center;gap:8px;font-size:var(--text-sm);padding-top:18px;">
+            <label class="check-field">
               <input type="checkbox" bind:checked={uActive} /> Account active
             </label>
           {/if}
@@ -725,7 +736,7 @@
       </div>
       <div class="modal-foot">
         <span></span>
-        <div style="display:flex;gap:8px;">
+        <div class="row-gap">
           <button type="button" onclick={() => (userModalOpen = false)}>Cancel</button>
           <button class="primary" type="submit" disabled={busy}>{editUserId ? "Save Changes" : "Create User"}</button>
         </div>
@@ -735,6 +746,24 @@
 {/if}
 
 <style>
+
+  /* Layout helpers (token-based, replace former inline styles). */
+  .h-title { margin: 0; font-size: var(--text-lg); }
+  .m-0 { margin: 0; }
+  .mt-1 { margin-top: var(--sp-1); }
+  .mt-2 { margin-top: var(--sp-2); }
+  .row-gap { display: flex; align-items: center; gap: var(--sp-2); }
+  .row-wrap { display: flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap; }
+  .row-between { display: flex; justify-content: space-between; align-items: center; gap: var(--sp-3); }
+  .grow { flex: 1; min-width: 160px; }
+  .w-auto { width: auto; }
+  .w-640 { width: min(640px, 100%); }
+  .w-520 { width: min(520px, 100%); }
+  .check { display: inline-flex; align-items: center; gap: 6px; }
+  .check-row { display: flex; gap: var(--sp-5); font-size: var(--text-sm); }
+  .check-field { display: flex; align-items: center; gap: var(--sp-2); font-size: var(--text-sm); padding-top: 18px; }
+  .sub-label { font-size: var(--text-xs); font-weight: 600; color: var(--ink-2); margin-bottom: var(--sp-2); }
+  .radio-row { display: flex; gap: var(--sp-4); margin-bottom: var(--sp-3); font-size: var(--text-sm); }
   .set-wrap { display: flex; flex-direction: column; gap: var(--sp-4); }
   .view-head { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: var(--sp-3); }
   .view-head h1 { margin: 0; font-size: var(--text-xl); }
@@ -747,6 +776,16 @@
   .xor-box { padding: var(--sp-3); border: 1px solid var(--border-default); border-radius: var(--radius-sm); background: var(--bg-elevated); }
   .row-item { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 12px 16px; }
   .row-actions { display: flex; gap: 6px; flex-shrink: 0; }
+  .row-item > div:first-child { min-width: 0; flex: 1; }
+  .proj-meta {
+    display: grid;
+    grid-template-columns: max-content minmax(0, 1fr);
+    gap: 2px var(--sp-3);
+    margin: var(--sp-2) 0 0;
+    font-size: var(--text-xs);
+  }
+  .proj-meta dt { color: var(--ink-3); }
+  .proj-meta dd { margin: 0; color: var(--ink-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .row-sub { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 8px 0; border-top: 1px solid var(--border-subtle); }
   .muted { font-size: var(--text-xs); color: var(--ink-2); }
 </style>

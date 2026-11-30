@@ -32,6 +32,7 @@ export interface Project {
 
 export type TaskStatus = "new" | "todo" | "in_progress" | "review" | "completed" | "retro" | "done" | "cancelled";
 export type TaskPriority = "urgent" | "high" | "medium" | "low";
+export type TaskType = "feature" | "bug" | "refactor" | "chore";
 
 export interface Task {
   id: string;
@@ -41,6 +42,7 @@ export interface Task {
   title: string;
   status: TaskStatus;
   paused: boolean;
+  type: TaskType;
   priority: TaskPriority;
   labels: string[];
   baseBranch: string | null;

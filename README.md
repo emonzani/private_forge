@@ -11,7 +11,6 @@
 > **Early Access — Not Yet Production Ready.**
 > This is MIT-licensed open-source software under active development. While it already passes automated tests, **it still requires extensive real-world testing before production deployment**. Spin it up locally, try it with your AI agents, push its limits, and help us harden it.
 
-
 ---
 
 ## Why Private Forge?
@@ -26,9 +25,10 @@ If you have tried coding with AI agents, you already know the two traps:
 It is an **open-source, self-hosted agentic workbench** that connects directly to your local LLM server (`llama.cpp`, `ollama`, `strata`, `ninfer`, or any OpenAI-compatible endpoint) and wraps it in a disciplined software engineering lifecycle:
 
 - **Think before coding:** An interactive **9-step Task Wizard** grills your requirements against your actual docs, glossary, and ADRs, produces a crisp specification, and slices it into vertical tracer-bullet subtasks.
-- **Execute safely, never on `main`:** Every task runs in its own **isolated Git worktree** and **OS-level sandbox**, with pre-linked dependencies so tests actually run.
-- **Review like a senior team:** Each subtask passes through an automated **implement → code-review** loop, followed by a whole-task two-axis review (Standards + Spec) and your chosen **human or LLM merge gate**.
-- **Learn from every task:** After merge, Private Forge generates a **Retrospective** and maintains a live **Knowledge Base** (Glossary + ADRs) that agents read *and* update automatically — so your 10th task is smarter than your 1st.
+- **Diagnose bugs, don't guess:** Tasks of type **Bug** follow the `diagnosing-bugs` skill: the wizard collects a reproducible bug report, and the agent must reproduce the symptom, fix it with a regression test, and clean up its debug instrumentation.
+- **Execute safely, never on `main`:** Every task runs in its own **isolated Git worktree**, and agent shell commands run in an **OS-level sandbox** when one is available (set `SANDBOX_MODE=strict` to refuse running without it), with pre-linked dependencies so tests actually run.
+- **Review like a senior team:** Each subtask passes through an automated **implement → code-review** loop, followed by a whole-task review, and your chosen **human or LLM merge gate**. Every review runs two independent reviewers, **Standards** and **Spec**, reported separately; only findings that cite a documented rule or quote the spec fail it. Reviews are capped at 3 rounds per subtask and 3 whole-task rounds before a human decides.
+- **Learn from hard tasks:** After merge, Private Forge runs a **Retrospective** when the task was harder than it should have been (failed runs, repeated reviews, pauses, human send-backs, or any bug fix) and skips it after a smooth run. It also maintains a live **Knowledge Base** (Glossary + ADRs) that agents read *and* update automatically — so your 10th task is smarter than your 1st.
 - **See everything in real time:** Watch every checkpoint, tool call, diff, token/s throughput, LLM slot occupancy, and host CPU/RAM/GPU metric from a calm, Grafana-inspired UI.
 
 > **100% yours. 100% local. 100% open-source (MIT).**  
@@ -40,16 +40,21 @@ It is an **open-source, self-hosted agentic workbench** that connects directly t
 
 ```
   1. New Task Wizard (Interactive)
-     Metadata ─▶ Todo ─▶ Grill Chat ─▶ Spec ─▶ Vertical Subtasks ─▶ Draft (New)
+     Feature:  Metadata ─▶ Todo ─▶ Grill Chat ─▶ Spec ─▶ Vertical Subtasks ─▶ Draft (New)
+               (small change: skip Spec and Subtasks; the pipeline runs a single subtask)
+     Bug:      Metadata ─▶ Bug Description ─▶ Bug Intake ─▶ Bug Report ─▶ 1 Fix Ticket ─▶ Draft (New)
                                                                        │
   2. Automated Durable Pipeline (when you move the card to Todo)       ▼
-     Todo ─▶ In Progress (worktree + sandbox: implement ↔ code-review per subtask)
+     Todo ─▶ In Progress (worktree + sandbox: implement ↔ code-review per subtask;
+                          bugs run diagnosing-bugs and pause if the bug cannot be reproduced)
           ─▶ Review (full-task Standards + Spec review)
           ─▶ Completed (local / remote-direct / GitHub PR / GitLab MR — human or LLM approval)
-          ─▶ Retro (automated retrospective) ─▶ Done
+          ─▶ Retro (only after a hard run) ─▶ Done
 ```
 
-You stay in complete control: **pause, resume, cancel, inspect trajectories, or send a completed task back with new instructions** at any point. Every step is persisted in the database and a JSONL write-ahead log, so even a server restart picks up cleanly where it left off.
+You stay in complete control: **pause, resume, cancel, inspect trajectories, or send a completed task back with new instructions** at any point. Every agent step is persisted in the database and a JSONL transcript for inspection. After a server restart, interrupted runs are marked paused and each task resumes from the start of the stage it was in (for example, the current subtask's implement or review run), not from the last step.
+
+Task types are `feature`, `bug`, `refactor` and `chore`. Only `bug` changes the flow; the others are labels.
 
 ---
 
@@ -59,11 +64,11 @@ You stay in complete control: **pause, resume, cancel, inspect trajectories, or 
 | :--- | :--- |
 | **"My local LLM gets overwhelmed or stalls"** | Auto-detects server parallelism (`GET /props` → `total_slots` & `/slots`), queues calls with **priority + aging** (`Interactive Wizard` > `Task Agents` > `Retrospectives`), and lets you tune `reasoning_effort` & `max_tokens` per endpoint. |
 | **"Agents forget our domain terms & architecture"** | Built-in **Global & Project Glossary**, **ADRs**, and **Retrospectives** stored in the app database — injected into every prompt and directly writable by agents via built-in `glossary_upsert` & `adr_create` tools. |
-| **"I don't trust an AI running shell commands"** | Isolated **Git worktrees** per task + **OS sandbox** (`win-restricted` / `bwrap` / `seatbelt`) + temporary-file commit guardrails + configurable **Human Approval** before anything merges. |
+| **"I don't trust an AI running shell commands"** | Isolated **Git worktrees** per task + **OS sandbox** (`win-restricted` / `bwrap` / `seatbelt`; with the default `SANDBOX_MODE=auto` commands run unsandboxed, with a logged warning, when no backend works) + temporary-file commit guardrails + configurable **Human Approval** before anything merges. Local merges refuse to run over uncommitted changes in your working directory. |
 | **"I want to use it with my team"** | Multi-user **scrypt authentication**, HttpOnly sessions + CSRF protection, API keys, global `admin`/`member` roles, per-project **ACL** (`owner`, `maintainer`, `contributor`, `viewer`), and ACL-filtered live SSE streams. |
 | **"Docs live in our repo — or in HiveVault"** | Clean XOR configuration per project: point to a local **Docs Folder** *or* connect directly to a **Company Brain HiveVault**. |
 | **"I want visibility, not a black box"** | Built-in **Observability Dashboards** (uPlot time-series, KPI sparklines, LLM throughput/latency by purpose, pipeline funnel, host CPU/RAM/Disk/GPU) + Prometheus `/metrics`. |
-| **"Developer tools shouldn't hurt my eyes"** | Calm, accessible **Svelte 5** interface with **Dark & Light themes**, **EN / IT i18n**, live Markdown rendering, sticky auto-scroll, WCAG 2.2 AA contrast, full modal focus traps, and `prefers-reduced-motion` support. |
+| **"Developer tools shouldn't hurt my eyes"** | Calm, accessible **Svelte 5** interface with **Dark & Light themes**, **EN / IT i18n** (navigation, Kanban, task wizard, task inspector and login; other views are partly translated), live Markdown rendering, sticky auto-scroll, WCAG 2.2 AA contrast, full modal focus traps, and `prefers-reduced-motion` support. |
 
 ---
 
@@ -88,31 +93,45 @@ npm install
 ```
 > **Windows PowerShell note:** If PowerShell blocks `npm.ps1` due to execution policy, use `npm.cmd` (e.g. `npm.cmd install`, `npm.cmd run web:build`, `npm.cmd start`).
 
-### 3. Install Agent Skills (from Matt Pocock's repository)
-Private Forge's workflow prompts (`grill-with-docs`, `grilling`, `domain-modeling`, `to-spec`, `to-tickets`, `implement`, `tdd`, `code-review`, `retro`, `writing-for-agents`, etc.) are **not bundled** in this repository — they are authored by **Matt Pocock** and must be installed directly from [`github.com/mattpocock/skills`](https://github.com/mattpocock/skills).
+### 3. Install the Agent Skills (from Matt Pocock's repository)
+Private Forge drives its workflow with `SKILL.md` prompts written by **Matt Pocock**. They are **not bundled** in this repository: install them from [`github.com/mattpocock/skills`](https://github.com/mattpocock/skills) (MIT).
 
-**Option A — Copy into `./skills` (recommended):**
+Private Forge uses these skills:
+
+| Step | Skills |
+| :--- | :--- |
+| Task Wizard | `grill-with-docs` (with `grilling` and `domain-modeling`), `to-spec`, `to-tickets` |
+| Implementation | `implement` (with `tdd`), `diagnosing-bugs` for tasks of type **Bug** |
+| Review & learning | `code-review`, `retro` (with `writing-for-agents`) |
+
+The upstream repository groups skills by category (`skills/engineering/tdd/SKILL.md`, `skills/productivity/grilling/SKILL.md`, …). Private Forge reads both a flat layout (`<SKILLS_DIR>/<name>/SKILL.md`) and that category layout (`<SKILLS_DIR>/<category>/<name>/SKILL.md`), so pick either option.
+
+**Option A — Point `SKILLS_DIR` at a checkout (recommended, easy to update):**
+
+```bash
+git clone --depth 1 https://github.com/mattpocock/skills.git ../mattpocock-skills
+```
+
+Then set `SKILLS_DIR=../mattpocock-skills/skills` in your `.env` (step 4). To update the skills later, run `git -C ../mattpocock-skills pull` and restart Private Forge.
+
+**Option B — Copy the skill folders into `./skills`:**
 
 ```bash
 # macOS / Linux
 git clone --depth 1 https://github.com/mattpocock/skills.git /tmp/mattpocock-skills
-cp -R /tmp/mattpocock-skills/* ./skills/
+cp -R /tmp/mattpocock-skills/skills/*/* ./skills/
 rm -rf /tmp/mattpocock-skills
 ```
 ```powershell
 # Windows (PowerShell)
 git clone --depth 1 https://github.com/mattpocock/skills.git "$env:TEMP\mattpocock-skills"
-Get-ChildItem "$env:TEMP\mattpocock-skills" -Directory | Where-Object { $_.Name -ne '.git' } | Copy-Item -Destination .\skills -Recurse -Force
+Get-ChildItem "$env:TEMP\mattpocock-skills\skills" -Directory | Get-ChildItem -Directory | Copy-Item -Destination .\skills -Recurse -Force
 Remove-Item "$env:TEMP\mattpocock-skills" -Recurse -Force
 ```
 
-**Option B — Clone alongside and point `SKILLS_DIR` to it:**
-```bash
-git clone https://github.com/mattpocock/skills.git ../mattpocock-skills
-# Then set SKILLS_DIR=../mattpocock-skills in your .env file
-```
+Keep the default `SKILLS_DIR=./skills`. The copied folders are git-ignored.
 
-*(Private Forge automatically discovers every `<skill-name>/SKILL.md` folder inside `SKILLS_DIR` on startup.)*
+To check that they are found, sign in after step 6 and open `http://localhost:3900/api/v1/skills`: it must list every skill in the table above. A missing skill does not stop Private Forge, but that step falls back to a generic one-line instruction and results get noticeably worse.
 
 ### 4. Configure environment variables
 Copy `.env.example` to `.env`:
@@ -134,11 +153,16 @@ Edit `.env` to point to your local LLM server:
 | `HOST` | `0.0.0.0` | Network bind address |
 | `DATABASE_URL` | `pglite://./data/pglite` | Embedded PGlite (zero-setup) or `postgres://user:pass@host:5432/private_forge` |
 | `DATA_DIR` | `./data` | Storage for agent transcripts, git worktrees, and sandbox cache |
-| `SKILLS_DIR` | `./skills` | Path to your installed `SKILL.md` directories |
 | `MASTER_KEY` | *(empty)* | 32-byte base64 key or passphrase for encrypting stored secrets (**set in production**) |
-| `DEFAULT_LLM_URL` | `http://localhost:8000` | Base URL of your local LLM server (e.g. `http://localhost:8000` or `http://localhost:11434`) |
+| `DEFAULT_LLM_URL` | `http://127.0.0.1:8000` | Base URL of your local LLM server (e.g. `http://localhost:8000` or `http://localhost:11434`) |
 | `DEFAULT_LLM_NAME` | `Local llama.cpp` | Display name for the default LLM endpoint |
 | `DEFAULT_LLM_KIND` | `llamacpp` | Backend type (`llamacpp`, `ollama`, `strata`, `ninfer`, `openai`) |
+| `SANDBOX_MODE` | `auto` | `auto` (sandbox when available, otherwise run unsandboxed with a warning), `strict` (refuse commands without a working sandbox), `off` |
+| `SANDBOX_BACKEND` | `auto` | `auto`, `bwrap`, `win-restricted`, `win-appcontainer`, `seatbelt`, `none` |
+| `SANDBOX_ALLOW_NETWORK` | `true` | Network access for implement-stage commands (review stages never get network) |
+| `WEB_DIR` | `packages/web/dist` | Path of the built web UI |
+| `SKILLS_DIR` | `./skills` | Folder with the `SKILL.md` workflow prompts installed in step 3 (`./skills` or `../mattpocock-skills/skills`) |
+| `LOG_LEVEL` | `info` | Server log level |
 
 > [!TIP]
 > Generate a strong `MASTER_KEY` in one command:
@@ -171,7 +195,7 @@ Database migrations run automatically on startup. Your workbench is immediately 
    - Point **Working Directory** to any local Git repo (or an empty folder — Private Forge initializes Git for you).
    - Pick your documentation source (**Local Docs Folder** *or* **Company Brain HiveVault**).
    - Choose your **Merge Policy** (`local`, `remote-direct`, `remote-pr`, `remote-mr`) and approval mode (`human` or `llm`).
-4. Open **Kanban**, click **+ New Task**, walk through the **9-Step Wizard**, and click **Save & Move to Todo**.
+4. Open **Kanban**, click **+ New Task**, pick the task **Type** (choose **Bug** to run the `diagnosing-bugs` flow), walk through the **9-Step Wizard**, and click **Save & Move to Todo**. Rebuild the UI with `npm run web:build` after pulling changes, since `npm start` serves the last build.
 5. Switch to **Trajectory** or **Dashboards** and watch your local LLM implement, test, review, merge, and reflect on your task in real time.
 
 ---
@@ -187,7 +211,7 @@ npm run check      # TypeScript typecheck + Svelte check + end-to-end Vitest sui
 ## Credits & Third-Party Skills Disclaimer
 
 > [!IMPORTANT]
-> **Third-Party Skills Disclaimer:** The workflow skill definitions used by Private Forge (`grill-with-docs`, `grilling`, `domain-modeling`, `to-spec`, `to-tickets`, `implement`, `tdd`, `code-review`, `retro`, `writing-for-agents`, etc.) are authored by **Matt Pocock** ([github.com/mattpocock/skills](https://github.com/mattpocock/skills)) and are **not** my original work. They are **not included** in this repository — please install them directly from Matt Pocock's repository as described in [Step 3](#3-install-agent-skills-from-matt-pococks-repository) and respect their upstream license and terms.
+> **Third-Party Skills Disclaimer:** The workflow skills used by Private Forge (`grill-with-docs`, `grilling`, `domain-modeling`, `to-spec`, `to-tickets`, `implement`, `tdd`, `diagnosing-bugs`, `code-review`, `retro`, `writing-for-agents`) are authored by **Matt Pocock** ([github.com/mattpocock/skills](https://github.com/mattpocock/skills)) and are **not** my original work. They are **not included** in this repository: install them from Matt Pocock's repository as described in [step 3](#3-install-the-agent-skills-from-matt-pococks-repository) and respect their upstream license and terms.
 
 ---
 

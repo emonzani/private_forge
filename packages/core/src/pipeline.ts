@@ -1,8 +1,8 @@
 import { existsSync } from "node:fs";
-import { resolve } from "node:path";
+import { isAbsolute, relative, resolve } from "node:path";
 import type { Db } from "@pforge/db";
 import { LLM_PRIORITY, type LlmService } from "@pforge/llm";
-import { badRequest, conflict, logger } from "@pforge/shared";
+import { badRequest, conflict, logger, type SandboxConfig } from "@pforge/shared";
 import { runAgent } from "./agent.ts";
 import type { EventBus } from "./events.ts";
 import { branchDiff, createWorktree, diffStat, executeMerge, removeWorktree } from "./git.ts";
@@ -10,11 +10,68 @@ import type { KnowledgeService, RetroFinding } from "./knowledge.ts";
 import type { Project, ProjectService } from "./projects.ts";
 import type { SkillRegistry } from "./skills.ts";
 import type { Task, TaskService } from "./tasks.ts";
+import { BUG_ACCEPTANCE_CRITERIA } from "./wizard.ts";
+import { describeRepoGuardrails } from "./guardrails.ts";
 
 const log = logger("pipeline");
 
+function isInside(root: string, path: string): boolean {
+  const rel = relative(resolve(root), resolve(path));
+  return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
+}
+
 const PRIORITY_WEIGHT: Record<string, number> = { urgent: 4, high: 3, medium: 2, low: 1 };
 const MAX_SUBTASK_REVIEW_ROUNDS = 3;
+const MAX_TASK_REVIEW_ROUNDS = 3;
+
+const KB_REVIEW_NOTE =
+  "Note: Project Glossary and ADRs are stored in Private Forge's Knowledge Base database (snapshot below), NOT in `GLOSSARY.md` or `docs/adr/*.md`. Do not fail the review because those files were not modified in git.";
+
+/** Reasons a finished task is worth a retro; empty means the run was smooth and retro is skipped. */
+export function retroSignals(
+  task: Pick<Task, "type">,
+  runs: Array<{ stage: string; status: string }>,
+  events: Array<{ eventType: string; actor: string; fromStatus: string | null; toStatus: string | null }>,
+): string[] {
+  const reasons: string[] = [];
+  if (task.type === "bug") reasons.push("bug fix: ask what would have prevented it");
+  const failed = runs.filter((r) => r.status === "failed").length;
+  if (failed) reasons.push(`${failed} failed agent run(s)`);
+  const reviewsPerStage = new Map<string, number>();
+  for (const r of runs) {
+    if (/^(code-review|task-review):.*:spec$/.test(r.stage)) reviewsPerStage.set(r.stage, (reviewsPerStage.get(r.stage) ?? 0) + 1);
+  }
+  const repeated = [...reviewsPerStage.entries()].filter(([, n]) => n > 1);
+  if (repeated.length) reasons.push(`review needed several rounds (${repeated.map(([s, n]) => `${s} ×${n}`).join(", ")})`);
+  if (events.some((e) => e.eventType === "paused" && e.actor === "system")) reasons.push("pipeline paused the task on an error or a limit");
+  if (events.some((e) => e.eventType === "status_changed" && e.fromStatus === "completed" && e.toStatus === "in_progress")) {
+    reasons.push("a human sent the task back with new instructions");
+  }
+  return reasons;
+}
+
+function sectionBetween(text: string, start: string, end: string): string {
+  const i = text.indexOf(start);
+  if (i < 0) return "";
+  const from = i + start.length;
+  const j = text.indexOf(end, from);
+  return text.slice(from, j < 0 ? undefined : j).trim();
+}
+/** Diagnosis needs room for loop building, minimising and instrumenting before the fix. */
+const BUG_MAX_STEPS = 40;
+
+const BUG_AGENT_DIRECTIVE = [
+  "This subtask is a BUG. Run the `diagnosing-bugs` phases above in this workspace using your tools; nobody is available to answer questions during this run.",
+  "- Phase 1: build the feedback loop with `bash` and show its red output before reading code for a theory.",
+  "- Phase 3: write your 3–5 ranked, falsifiable hypotheses in a message, then continue with your own ranking.",
+  "- Phase 5–6: commit with `git_commit`; the commit message must state the confirmed root-cause hypothesis. Remove every `[DEBUG-` log and throwaway harness before committing.",
+  "- Record any glossary terms or ADRs with `glossary_upsert` / `adr_create` (not as files). A missing correct seam is an architecture finding: record it with `adr_create` (status `proposed`) and mention it in `finish`.",
+  "- If you cannot build a feedback loop, do NOT guess a fix: call `finish` with ok=false, list what you tried in `details`, and say what you need (environment access, a redacted artifact, or permission for temporary instrumentation).",
+  "- On success call `finish` with ok=true and `details` containing: the feedback-loop command, the confirmed hypothesis, and the regression test (or why no correct seam exists).",
+].join("\n");
+
+const BUG_REVIEW_DIRECTIVE =
+  "This is a BUG fix produced with `diagnosing-bugs`. Besides Standards and Spec, fail the review (ok=false) if: the diff adds no regression test and the diagnosis report does not explain why no correct seam exists; any `[DEBUG-` instrumentation or throwaway harness remains in the diff; or the change fixes something other than the reported symptom.";
 
 /**
  * Automated durable task pipeline & scheduler.
@@ -45,6 +102,7 @@ export class TaskPipeline {
     private skills: SkillRegistry,
     private events: EventBus,
     private dataDir: string,
+    private sandboxConfig?: SandboxConfig,
   ) {}
 
   async start(pollMs = 4000): Promise<void> {
@@ -64,10 +122,14 @@ export class TaskPipeline {
   }
 
   private async recoverInterruptedRuns(): Promise<void> {
-    // Mark any leftover 'running' runs from a previous crash as 'paused' so tasks resume cleanly
+    // Runs left 'running' by a crash are never resumed: the task restarts its stage in a new run.
+    // Close them as cancelled so they do not look resumable or stay "paused" forever.
     const stale = await this.db.query<{ id: string; task_id: string }>(`select id, task_id from runs where status = 'running'`);
     for (const r of stale) {
-      await this.db.query(`update runs set status = 'paused', error = 'Interrupted by restart; ready to resume', updated_at = now() where id = $1`, [r.id]);
+      await this.db.query(
+        `update runs set status = 'cancelled', error = 'Interrupted by restart; the task restarts this stage in a new run', finished_at = now(), updated_at = now() where id = $1`,
+        [r.id],
+      );
       log.info("recovered interrupted run", { runId: r.id, taskId: r.task_id });
     }
   }
@@ -167,7 +229,13 @@ export class TaskPipeline {
 
   /** Human rejects merge in `completed` state, provides new instructions, and sends back to `in_progress`. */
   async requestChangesFromCompleted(taskId: string, feedback: string, actor: string): Promise<Task> {
+    if (this.activeControllers.has(taskId)) {
+      throw conflict("Task is currently busy (merge or pipeline already running)");
+    }
     const task = await this.tasks.get(taskId);
+    if (task.status !== "completed" || task.mergeStatus !== "awaiting_human") {
+      throw badRequest(`Changes can only be requested on a task awaiting merge approval (status=${task.status}, mergeStatus=${task.mergeStatus})`);
+    }
     await this.tasks.create({
       projectId: task.projectId,
       parentId: task.id,
@@ -253,12 +321,12 @@ export class TaskPipeline {
 
   /** Guarantees an isolated worktree exists on the task's feature branch before running implement/review agents. */
   private async ensureTaskWorktree(task: Task, project: Project): Promise<string> {
-    if (task.worktreePath && existsSync(task.worktreePath)) {
+    const wtRoot = resolve(this.dataDir, "worktrees", project.id);
+    if (task.worktreePath && existsSync(task.worktreePath) && isInside(wtRoot, task.worktreePath)) {
       return task.worktreePath;
     }
     const baseBranch = task.baseBranch || project.mainBranch;
     const featureBranch = task.featureBranch || `${project.featurePrefix}${task.code.toLowerCase()}`;
-    const wtRoot = resolve(this.dataDir, "worktrees", project.id);
     const worktreePath = await createWorktree({
       repoDir: project.workingDir,
       worktreeRoot: wtRoot,
@@ -292,21 +360,24 @@ export class TaskPipeline {
     const baseBranch = task.baseBranch || project.mainBranch;
     let subtasks = task.subtasks ?? [];
 
+    const isBug = task.type === "bug";
+
     // If user moved a task to todo without subtasks, create a single default subtask
     if (subtasks.length === 0) {
       const sub = await this.tasks.create({
         projectId: task.projectId,
         parentId: task.id,
-        title: task.title,
+        title: isBug ? `Diagnose and fix: ${task.title}` : task.title,
         priority: task.priority,
         todoMd: task.specMd || task.todoMd,
+        acceptanceCriteria: isBug ? BUG_ACCEPTANCE_CRITERIA : undefined,
         status: "todo",
       });
       subtasks = [sub];
     }
 
-    const implSkill = this.skills.compose("implement");
-    const reviewSkill = this.skills.compose("code-review");
+    // Bugs run the `diagnosing-bugs` loop instead of `implement` (its Phase 5 already covers the regression test).
+    const implSkill = this.skills.compose(isBug ? "diagnosing-bugs" : "implement");
     const readDocs = () => this.projects.readProjectDocs(project.id, 12_000);
 
     while (!signal.aborted) {
@@ -340,28 +411,32 @@ export class TaskPipeline {
         const freshGlossary = await this.knowledge.formatGlossaryPrompt(project.id);
         const freshAdrs = await this.knowledge.formatAdrsPrompt(project.id);
 
-        // 1. Implement subtask
-        await runAgent({
+        // 1. Implement subtask (or diagnose and fix, for bugs)
+        const impl = await runAgent({
           db: this.db,
           llm: this.llm,
           events: this.events,
           knowledge: this.knowledge,
           dataDir: this.dataDir,
+          sandboxConfig: this.sandboxConfig,
           projectId: project.id,
           taskId: task.id,
           subtaskId: next.id,
           endpointId: project.llmEndpointId,
-          stage: `implement:${next.code}`,
+          stage: `${isBug ? "diagnose" : "implement"}:${next.code}`,
           workDir,
           trustedRepoRoot: project.workingDir,
           allowWrite: true,
           readDocs,
+          maxSteps: isBug ? BUG_MAX_STEPS : undefined,
           signal,
           systemPrompt: [
             implSkill,
             `Glossary:\n${freshGlossary}`,
             `ADRs:\n${freshAdrs}`,
-            "Implement the subtask cleanly in the workspace, run tests/typechecks with `bash`, record any glossary terms or ADRs in Private Forge's Knowledge Base using `glossary_upsert` / `adr_create` (do NOT create standalone GLOSSARY.md or docs/adr/*.md files), commit with `git_commit`, then call `finish`.",
+            isBug
+              ? BUG_AGENT_DIRECTIVE
+              : "Implement the subtask cleanly in the workspace, run tests/typechecks with `bash`, record any glossary terms or ADRs in Private Forge's Knowledge Base using `glossary_upsert` / `adr_create` (do NOT create standalone GLOSSARY.md or docs/adr/*.md files), commit with `git_commit`, then call `finish`.",
           ].join("\n\n"),
           userPrompt: [
             `Parent Task: ${task.code} — ${task.title}`,
@@ -375,39 +450,35 @@ export class TaskPipeline {
             .join("\n\n"),
         });
 
-        // 2. Code review of subtask (refresh Knowledge Base snapshot so reviewer sees glossary_upsert / adr_create records)
+        // diagnosing-bugs: no feedback loop means stop and ask for access or artifacts, never guess a fix.
+        if (isBug && !impl.ok) {
+          const blocked = `Diagnosis of ${next.code} stopped: ${impl.summary}\n${impl.details}`.trim();
+          await this.tasks.update(next.id, { status: "in_progress", reviewFeedback: blocked }, "system");
+          await this.tasks.update(task.id, { paused: true, reviewFeedback: blocked }, "system");
+          return;
+        }
+
+        // 2. Two-axis code review of the subtask (Standards and Spec run as separate agents)
         await this.tasks.update(next.id, { status: "review" }, "system");
-        const diff = await branchDiff(workDir, baseBranch);
-        const revGlossary = await this.knowledge.formatGlossaryPrompt(project.id);
-        const revAdrs = await this.knowledge.formatAdrsPrompt(project.id);
-        const rev = await runAgent({
-          db: this.db,
-          llm: this.llm,
-          events: this.events,
-          dataDir: this.dataDir,
-          projectId: project.id,
-          taskId: task.id,
+        const rev = await this.twoAxisReview({
+          task,
+          project,
           subtaskId: next.id,
-          endpointId: project.llmEndpointId,
           stage: `code-review:${next.code}`,
+          scope: "subtask",
           workDir,
-          trustedRepoRoot: project.workingDir,
-          allowWrite: false,
+          baseBranch,
           readDocs,
-          maxSteps: 14,
           signal,
-          systemPrompt: [
-            reviewSkill,
-            "Note: Project Glossary and ADRs are stored in Private Forge's Knowledge Base database (provided below), NOT in standalone `GLOSSARY.md` or `docs/adr/*.md` files. Verify any glossary/ADR requirements against the Private Forge Knowledge Base snapshot below — do NOT fail review because those files were not modified in git.",
-            "Review the subtask implementation along Standards and Spec axes. Keep your review focused (use at most 3–5 tool calls) and call `finish` promptly with ok=true if acceptable, or ok=false with concrete actionable findings in `details`.",
-          ].join("\n\n"),
-          userPrompt: [
-            `Subtask ${next.code}: ${next.title}`,
+          isBug,
+          header: `Subtask ${next.code}: ${next.title}`,
+          spec: [
             `Requirements:\n${next.todoMd}`,
-            `Private Forge Knowledge Base — Current Glossary:\n${revGlossary}`,
-            `Private Forge Knowledge Base — Current ADRs:\n${revAdrs}`,
-            `Diff (${baseBranch}...HEAD):\n\`\`\`diff\n${diff}\n\`\`\``,
-          ].join("\n\n"),
+            next.acceptanceCriteria.length ? `Acceptance Criteria:\n- ${next.acceptanceCriteria.join("\n- ")}` : "",
+          ]
+            .filter(Boolean)
+            .join("\n\n"),
+          extraContext: isBug ? `Diagnosis report from the fixing agent:\n${impl.summary}\n${impl.details}` : "",
         });
 
         if (rev.ok) {
@@ -433,44 +504,39 @@ export class TaskPipeline {
   private async handleReview(task: Task, project: Project, signal: AbortSignal): Promise<void> {
     const workDir = await this.ensureTaskWorktree(task, project);
     const baseBranch = task.baseBranch || project.mainBranch;
-    const diff = await branchDiff(workDir, baseBranch);
     const stat = await diffStat(workDir, baseBranch);
-    const reviewSkill = this.skills.compose("code-review");
-    const revGlossary = await this.knowledge.formatGlossaryPrompt(project.id);
-    const revAdrs = await this.knowledge.formatAdrsPrompt(project.id);
 
-    const rev = await runAgent({
-      db: this.db,
-      llm: this.llm,
-      events: this.events,
-      dataDir: this.dataDir,
-      projectId: project.id,
-      taskId: task.id,
-      endpointId: project.llmEndpointId,
+    const rev = await this.twoAxisReview({
+      task,
+      project,
       stage: `task-review:${task.code}`,
+      scope: "task",
       workDir,
-      trustedRepoRoot: project.workingDir,
-      allowWrite: false,
+      baseBranch,
       readDocs: () => this.projects.readProjectDocs(project.id, 12_000),
-      maxSteps: 16,
       signal,
-      systemPrompt: [
-        reviewSkill,
-        "Note: Project Glossary and ADRs are stored in Private Forge's Knowledge Base database (provided below), NOT in standalone `GLOSSARY.md` or `docs/adr/*.md` files. Verify glossary/ADR requirements against the Private Forge Knowledge Base snapshot below — do NOT fail review because those files were not modified in git.",
-        "Perform a full-task two-axis code review (Standards + Spec). Keep tool calls concise and call `finish` promptly with ok=true if ready to complete, or ok=false with `details` and `newSubtasks` (list of corrective subtasks) if changes are required.",
-      ].join("\n\n"),
-      userPrompt: [
-        `Task ${task.code}: ${task.title}`,
-        `Specification:\n${task.specMd || task.todoMd}`,
-        `Private Forge Knowledge Base — Current Glossary:\n${revGlossary}`,
-        `Private Forge Knowledge Base — Current ADRs:\n${revAdrs}`,
-        `Diff Stat:\n${stat}`,
-        `Diff:\n\`\`\`diff\n${diff}\n\`\`\``,
-      ].join("\n\n"),
+      isBug: task.type === "bug",
+      header: `Task ${task.code}: ${task.title}`,
+      spec: `Specification:\n${task.specMd || task.todoMd}`,
+      extraContext: `Diff Stat:\n${stat}`,
     });
 
     if (rev.ok) {
       await this.tasks.update(task.id, { status: "completed", reviewFeedback: rev.summary, mergeStatus: "pending" }, "system");
+      return;
+    }
+
+    // Reviews do not converge (each fix adds code to review): cap the whole-task rounds and hand over to a human.
+    const rounds = await this.countTaskReviewRounds(task.id);
+    if (rounds >= MAX_TASK_REVIEW_ROUNDS) {
+      await this.tasks.update(
+        task.id,
+        {
+          paused: true,
+          reviewFeedback: `Whole-task review failed ${rounds} rounds in a row; paused for a human decision. Resume to allow ${MAX_TASK_REVIEW_ROUNDS} more rounds, or cancel.\n\n${rev.details}`,
+        },
+        "system",
+      );
       return;
     }
 
@@ -495,6 +561,126 @@ export class TaskPipeline {
       });
     }
     await this.tasks.update(task.id, { status: "in_progress", reviewFeedback: `${rev.summary}\n${rev.details}` }, "system");
+  }
+
+  /** Failed whole-task review rounds since the task was last resumed or sent back by a human. */
+  private async countTaskReviewRounds(taskId: string): Promise<number> {
+    const row = await this.db.one<{ n: number }>(
+      `select count(*)::int as n from runs
+       where task_id = $1 and stage like 'task-review:%:spec' and status = 'completed'
+         and started_at > coalesce(
+           (select max(created_at) from task_events
+            where task_id = $1
+              and (event_type = 'resumed' or (event_type = 'status_changed' and actor not in ('system', 'llm', 'wizard')))),
+           to_timestamp(0))`,
+      [taskId],
+    );
+    return row?.n ?? 0;
+  }
+
+  /**
+   * `code-review` as the skill describes it: two independent reviewers (Standards, Spec) with fresh contexts,
+   * reported side by side under `## Standards` and `## Spec`. Only findings that cite a documented rule or quote
+   * the spec fail an axis; baseline smells are judgement calls and never fail the review on their own.
+   */
+  private async twoAxisReview(p: {
+    task: Task;
+    project: Project;
+    subtaskId?: string;
+    stage: string;
+    scope: "subtask" | "task";
+    workDir: string;
+    baseBranch: string;
+    readDocs: () => Promise<string>;
+    signal: AbortSignal;
+    isBug: boolean;
+    header: string;
+    spec: string;
+    extraContext: string;
+  }): Promise<{ ok: boolean; summary: string; details: string; newSubtasks?: Array<{ title: string; todoMd: string; acceptanceCriteria?: string[] }> }> {
+    const diff = await branchDiff(p.workDir, p.baseBranch);
+    const [glossary, adrs] = await Promise.all([
+      this.knowledge.formatGlossaryPrompt(p.project.id),
+      this.knowledge.formatAdrsPrompt(p.project.id),
+    ]);
+    const skillBody = this.skills.get("code-review")?.body ?? "";
+    const smellBaseline = sectionBetween(skillBody, "### 3. Identify the standards sources", "### 4.");
+    const finishRule =
+      p.scope === "task"
+        ? "Call `finish` with ok=true if this axis passes, or ok=false with your findings in `details` and corrective `newSubtasks` (one per finding group)."
+        : "Call `finish` with ok=true if this axis passes, or ok=false with your findings in `details`.";
+    const userPrompt = [
+      p.header,
+      p.spec,
+      p.extraContext,
+      `Private Forge Knowledge Base — Current Glossary:\n${glossary}`,
+      `Private Forge Knowledge Base — Current ADRs:\n${adrs}`,
+      `Diff (${p.baseBranch}...HEAD):\n\`\`\`diff\n${diff}\n\`\`\``,
+    ]
+      .filter(Boolean)
+      .join("\n\n");
+
+    const run = (axis: "standards" | "spec", systemPrompt: string) =>
+      runAgent({
+        db: this.db,
+        llm: this.llm,
+        events: this.events,
+        dataDir: this.dataDir,
+        sandboxConfig: this.sandboxConfig,
+        projectId: p.project.id,
+        taskId: p.task.id,
+        subtaskId: p.subtaskId ?? null,
+        endpointId: p.project.llmEndpointId,
+        stage: `${p.stage}:${axis}`,
+        workDir: p.workDir,
+        trustedRepoRoot: p.project.workingDir,
+        allowWrite: false,
+        readDocs: p.readDocs,
+        maxSteps: p.scope === "task" ? 16 : 14,
+        signal: p.signal,
+        systemPrompt,
+        userPrompt,
+      });
+
+    const [standards, spec] = await Promise.all([
+      run(
+        "standards",
+        [
+          "# Skill: code-review — Standards axis",
+          "You are the Standards reviewer. Judge only whether the diff follows this repository's documented coding standards. Another reviewer covers the spec; do not review requirements.",
+          "Find the documented standards with `list_files`, `grep` and `read_file` (for example `CODING_STANDARDS.md`, `CONTRIBUTING.md`, lint and formatter configs). Skip anything tooling already enforces.",
+          smellBaseline ? `## Smell baseline\n${smellBaseline}` : "",
+          KB_REVIEW_NOTE,
+          "Report per file/hunk: (a) every violation of a documented standard, citing the file and the rule; (b) any baseline smell, named, with the hunk quoted. Mark each finding as a hard violation or a judgement call. Under 400 words.",
+          "Verdict rule: ok=false only when there is at least one hard violation that cites a documented rule. Judgement calls and smells go in `details` but never fail the review on their own.",
+          finishRule,
+        ]
+          .filter(Boolean)
+          .join("\n\n"),
+      ),
+      run(
+        "spec",
+        [
+          "# Skill: code-review — Spec axis",
+          "You are the Spec reviewer. Judge only whether the diff implements what the spec below asked for. Another reviewer covers coding standards; do not review style.",
+          KB_REVIEW_NOTE,
+          "Report: (a) requirements that are missing or partial; (b) behaviour in the diff that was not asked for (scope creep); (c) requirements that look implemented but look wrong. Quote the spec line for each finding. Under 400 words.",
+          "Verdict rule: ok=false only for findings that quote a line of the spec. Do not invent requirements the spec does not state.",
+          p.isBug ? BUG_REVIEW_DIRECTIVE : "",
+          finishRule,
+        ]
+          .filter(Boolean)
+          .join("\n\n"),
+      ),
+    ]);
+
+    const verdict = (ok: boolean) => (ok ? "pass" : "fail");
+    return {
+      ok: standards.ok && spec.ok,
+      summary: `Standards: ${verdict(standards.ok)} — ${standards.summary} | Spec: ${verdict(spec.ok)} — ${spec.summary}`,
+      details: `## Standards\n${standards.summary}\n${standards.details}\n\n## Spec\n${spec.summary}\n${spec.details}`.trim(),
+      newSubtasks: [...(standards.ok ? [] : standards.newSubtasks ?? []), ...(spec.ok ? [] : spec.newSubtasks ?? [])],
+    };
   }
 
   private async handleCompleted(task: Task, project: Project, signal: AbortSignal): Promise<boolean> {
@@ -528,12 +714,13 @@ export class TaskPipeline {
       signal,
     });
 
-    let approved = true;
+    // Fail closed: only an explicit `"approved": true` merges; anything unparseable goes to a human.
+    let approved = false;
     try {
       const m = res.content.match(/\{[\s\S]*\}/);
-      if (m) approved = Boolean((JSON.parse(m[0]) as { approved?: boolean }).approved);
+      if (m) approved = (JSON.parse(m[0]) as { approved?: unknown }).approved === true;
     } catch {
-      approved = !/\bfalse\b/i.test(res.content);
+      approved = false;
     }
 
     if (!approved) {
@@ -591,13 +778,22 @@ export class TaskPipeline {
       [task.id],
     );
 
+    // retro is for runs that were harder than they should have been; after a smooth run it mostly invents rules.
+    const struggles = retroSignals(task, runs, events);
+    if (struggles.length === 0) {
+      log.info("retro skipped: smooth run", { taskId: task.id });
+      await this.tasks.update(task.id, { status: "done" }, "system");
+      return;
+    }
+
     const retroMessages = [
       {
         role: "system" as const,
         content: [
           retroSkill,
           "You have NO tools available in this call. NEVER emit `<tool_call>`, `<function=...>`, or XML tags.",
-          "All session logs, runs, checkpoints, tool failures, and review outcomes are ALREADY provided in the user message below.",
+          "All session logs, runs, checkpoints, tool failures, and review outcomes are ALREADY provided in the user message below, together with a snapshot of the repository's guardrails (check scripts, hooks, CI, standards files). Judge whether a check exists, is unwired, or is missing from that snapshot.",
+          "Every finding must point to a specific moment in the session data (a run, checkpoint, review verdict or event). Drop any candidate you cannot trace to one.",
           "Analyze the completed task lifecycle and output ONLY valid JSON (optionally inside ```json ... ```) with shape: {\"summary\": \"...\", \"findings\": [{\"category\": \"Navigation|Automated checks|Coding standards|Tool economy|Information access\", \"severity\": \"high|medium|low\", \"title\": \"...\", \"recommendation\": \"...\"}], \"markdown\": \"full markdown report\"}.",
         ].join("\n\n"),
       },
@@ -605,12 +801,19 @@ export class TaskPipeline {
         role: "user" as const,
         content: [
           `Task ${task.code}: ${task.title}`,
+          task.type === "bug"
+            ? "This task fixed a BUG. Include at least one finding on what would have prevented the bug or caught it earlier (missing test, check, seam, or documentation)."
+            : "",
+          `Why this retro runs: ${struggles.join("; ")}`,
           `Subtasks: ${(task.subtasks ?? []).map((s) => `${s.code} ${s.title} (${s.status})`).join("; ")}`,
+          `Repository guardrails (${project.mainBranch}):\n${describeRepoGuardrails(project.workingDir)}`,
           `Runs (${runs.length}): ${JSON.stringify(runs)}`,
           `Key Checkpoints (verdicts & tool errors): ${JSON.stringify(checkpoints).slice(0, 10_000)}`,
           `Events: ${JSON.stringify(events.slice(0, 30))}`,
           `Review Feedback: ${task.reviewFeedback ?? "none"}`,
-        ].join("\n\n"),
+        ]
+          .filter(Boolean)
+          .join("\n\n"),
       },
     ];
 

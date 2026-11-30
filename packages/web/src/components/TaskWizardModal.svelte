@@ -3,12 +3,14 @@
   import { api } from "../lib/api.ts";
   import { renderMarkdown } from "../lib/markdown.ts";
   import { modalDialog } from "../lib/modal.ts";
-  import type { Project, Task, TaskChatMessage, TaskPriority } from "../lib/types.ts";
+  import { i18n } from "../lib/i18n.svelte.ts";
+  import type { Project, Task, TaskChatMessage, TaskPriority, TaskType } from "../lib/types.ts";
 
   let {
     project,
     streamContent = "",
     streamReasoning = "",
+    streamUsingTools = false,
     onResetStream,
     onTaskBound,
     onClose,
@@ -17,22 +19,35 @@
     project: Project;
     streamContent?: string;
     streamReasoning?: string;
+    streamUsingTools?: boolean;
     onResetStream?: () => void;
     onTaskBound?: (taskId: string) => void;
     onClose: () => void;
     onCompleted: (task: Task) => void;
   } = $props();
 
-  const STEPS = [
-    "1. Metadata",
-    "2. Todo",
-    "3. Grill Chat",
-    "4. Review Todo",
-    "5. To Spec",
-    "6. Review Spec",
-    "7. To Tickets",
-    "8. Review Subtasks",
-    "9. Finish",
+  const FEATURE_STEPS = [
+    "wiz.step.metadata",
+    "wiz.step.todo",
+    "wiz.step.grill",
+    "wiz.step.reviewTodo",
+    "wiz.step.toSpec",
+    "wiz.step.reviewSpec",
+    "wiz.step.toTickets",
+    "wiz.step.reviewSubtasks",
+    "wiz.step.finish",
+  ];
+  // Bugs follow diagnosing-bugs: intake interview, bug report, one "diagnose and fix" ticket.
+  const BUG_STEPS = [
+    "wiz.step.metadata",
+    "wiz.step.bugDescription",
+    "wiz.step.bugIntake",
+    "wiz.step.reviewDescription",
+    "wiz.step.bugReport",
+    "wiz.step.reviewReport",
+    "wiz.step.fixTicket",
+    "wiz.step.reviewTicket",
+    "wiz.step.finish",
   ];
 
   let step = $state(1);
@@ -41,6 +56,7 @@
 
   // Step 1 & 2 fields
   let title = $state("");
+  let type = $state<TaskType>("feature");
   let priority = $state<TaskPriority>("medium");
   let labelsText = $state("");
   let baseBranch = $state("");
@@ -49,6 +65,10 @@
   let previewMd = $state(false);
   let previewTodoReview = $state(true);
   let previewSpecReview = $state(true);
+
+  let isBug = $derived(type === "bug");
+  let steps = $derived(isBug ? BUG_STEPS : FEATURE_STEPS);
+  let chatRole = $derived(i18n.t(isBug ? "wiz.chatRoleBug" : "wiz.chatRole"));
 
   // Persisted draft task created when moving from Step 2 -> 3
   let task = $state<Task | null>(null);
@@ -62,6 +82,17 @@
   let editingSubId = $state<string | null>(null);
   let editSubTitle = $state("");
   let editSubTodo = $state("");
+  let editSubCriteria = $state("");
+  let editSubBlockedBy = $state<string[]>([]);
+
+  function toggleBlocker(id: string) {
+    editSubBlockedBy = editSubBlockedBy.includes(id) ? editSubBlockedBy.filter((b) => b !== id) : [...editSubBlockedBy, id];
+  }
+
+  function blockerCodes(ids: string[]): string {
+    const subs = task?.subtasks ?? [];
+    return ids.map((id) => subs.find((s) => s.id === id)?.code ?? "?").join(", ");
+  }
 
   // Sticky auto-scroll for interactive chat (Step 3) and streaming output (Steps 5 & 7)
   const BOTTOM_THRESHOLD_PX = 32;
@@ -110,9 +141,10 @@
   }
 
   async function ensureDraftTask(): Promise<Task> {
-    if (!title.trim()) throw new Error("Title is required");
+    if (!title.trim()) throw new Error(i18n.t("wiz.titleRequired"));
     const payload = {
       title: title.trim(),
+      type,
       priority,
       labels: parseList(labelsText),
       baseBranch: baseBranch.trim() || null,
@@ -242,7 +274,15 @@
 
   async function saveSubtaskEdit(subId: string) {
     if (!task) return;
-    await api(`/api/v1/tasks/${subId}`, { method: "PATCH", body: { title: editSubTitle, todoMd: editSubTodo } });
+    await api(`/api/v1/tasks/${subId}`, {
+      method: "PATCH",
+      body: {
+        title: editSubTitle,
+        todoMd: editSubTodo,
+        acceptanceCriteria: editSubCriteria.split("\n").map((s) => s.trim()).filter(Boolean),
+        blockedBy: editSubBlockedBy,
+      },
+    });
     editingSubId = null;
     task = await api<Task>(`/api/v1/tasks/${task.id}`);
   }
@@ -251,6 +291,23 @@
     if (!task) return;
     await api(`/api/v1/tasks/${subId}`, { method: "DELETE" });
     task = await api<Task>(`/api/v1/tasks/${task.id}`);
+  }
+
+  /** Single-session change: to-spec/to-tickets add nothing, so go straight to Finish; the pipeline runs one implement subtask. */
+  async function skipToFinish() {
+    if (!task || busy) return;
+    error = "";
+    busy = true;
+    try {
+      await api<Task>(`/api/v1/tasks/${task.id}`, { method: "PATCH", body: { todoMd } });
+      task = await api<Task>(`/api/v1/tasks/${task.id}/subtasks`, { method: "DELETE" });
+      specMd = "";
+      step = 9;
+    } catch (e) {
+      error = e instanceof Error ? e.message : String(e);
+    } finally {
+      busy = false;
+    }
   }
 
   async function clearAllAndRepeatGrill() {
@@ -287,84 +344,113 @@
   class="modal-backdrop"
   role="dialog"
   aria-modal="true"
-  aria-label="New Task Wizard"
+  aria-label={i18n.t("wiz.title")}
   use:modalDialog={{
     onClose,
     isDirty: () => busy || (!task && Boolean(title.trim() || todoMd.trim())),
-    confirmMessage: busy ? "An LLM generation is in progress. Close the wizard anyway?" : "Discard this unsaved task draft?",
+    confirmMessage: busy ? i18n.t("wiz.confirmBusy") : i18n.t("wiz.confirmDiscard"),
   }}
 >
   <div class="modal-panel wizard-panel">
     <div class="modal-head">
       <div>
-        <h2 style="margin:0;font-size:var(--text-lg);">New Task Wizard — {project.name}</h2>
-        <div class="stepper" aria-label="Wizard steps">
-          {#each STEPS as label, i}
-            <span class="step-pill" class:active={step === i + 1} class:done={step > i + 1}>{label}</span>
-          {/each}
+        <h2 style="margin:0;font-size:var(--text-lg);">{i18n.t("wiz.heading", { project: project.name })}</h2>
+        <div class="stepper">
+          <div class="step-now">
+            <span class="step-count">{i18n.t("wiz.stepOf", { n: step, total: steps.length })}</span>
+            <span class="step-label">{i18n.t(steps[step - 1] ?? "")}</span>
+          </div>
+          <ol
+            class="step-track"
+            aria-label={i18n.t("wiz.stepsAria")}
+          >
+            {#each steps as label, i}
+              <li
+                class="step-seg"
+                class:active={step === i + 1}
+                class:done={step > i + 1}
+                title={`${i + 1}. ${i18n.t(label)}`}
+                aria-current={step === i + 1 ? "step" : undefined}
+              >
+                <span class="sr-only">{i + 1}. {i18n.t(label)}</span>
+              </li>
+            {/each}
+          </ol>
         </div>
       </div>
-      <button class="ghost icon-btn" onclick={onClose} aria-label="Close wizard"><Icon name="close" size={16} /></button>
+      <button class="ghost icon-btn" onclick={onClose} aria-label={i18n.t("wiz.close")}><Icon name="close" size={16} /></button>
     </div>
 
     <div class="modal-body">
       {#if error}
-        <div class="error-banner" role="alert" style="margin-bottom:var(--sp-3);"><Icon name="alert" size={15} /> <span>{error}</span></div>
+        <div class="error-banner" role="alert" style="margin-bottom:var(--sp-3);"><Icon name="alert" size={14} /> <span>{error}</span></div>
       {/if}
 
       {#if step === 1}
         <div class="form-grid">
           <label class="field">
-            Title *
-            <input type="text" bind:value={title} placeholder="e.g. Add OAuth2 PKCE login flow" />
+            {i18n.t("wiz.fieldTitle")}
+            <input type="text" bind:value={title} placeholder={i18n.t("wiz.titlePh")} />
           </label>
           <div class="row-2">
             <label class="field">
-              Priority
+              {i18n.t("type.label")}
+              <select bind:value={type} disabled={Boolean(task)}>
+                <option value="feature">{i18n.t("type.feature")}</option>
+                <option value="bug">{i18n.t("type.bug")}</option>
+                <option value="refactor">{i18n.t("type.refactor")}</option>
+                <option value="chore">{i18n.t("type.chore")}</option>
+              </select>
+              {#if isBug}
+                <span class="field-hint">{i18n.t("wiz.bugHint")}</span>
+              {/if}
+            </label>
+            <label class="field">
+              {i18n.t("prio.label")}
               <select bind:value={priority}>
-                <option value="urgent">Urgent</option>
-                <option value="high">High</option>
-                <option value="medium">Medium</option>
-                <option value="low">Low</option>
+                <option value="urgent">{i18n.t("prio.urgent")}</option>
+                <option value="high">{i18n.t("prio.high")}</option>
+                <option value="medium">{i18n.t("prio.medium")}</option>
+                <option value="low">{i18n.t("prio.low")}</option>
               </select>
             </label>
             <label class="field">
-              Reference Git Branch (optional, overrides "{project.mainBranch}")
+              {i18n.t("wiz.baseBranch", { branch: project.mainBranch })}
               <input type="text" bind:value={baseBranch} placeholder={project.mainBranch} />
+            </label>
+            <label class="field">
+              {i18n.t("wiz.labels")}
+              <input type="text" bind:value={labelsText} placeholder="auth, backend, security" />
             </label>
           </div>
           <label class="field">
-            Labels (comma-separated)
-            <input type="text" bind:value={labelsText} placeholder="auth, backend, security" />
-          </label>
-          <label class="field">
-            Additional File Paths (comma or newline separated, relative to project dir)
+            {i18n.t("wiz.extraFiles")}
             <textarea rows="3" class="mono" bind:value={extraFilesText} placeholder="docs/architecture.md&#10;src/auth/index.ts"></textarea>
           </label>
         </div>
 
       {:else if step === 2}
         <div class="md-toolbar">
-          <span style="font-weight:600;font-size:var(--text-sm);">Task Description (Markdown)</span>
-          <div class="seg" role="group" aria-label="View mode">
-            <button class="sm" aria-pressed={!previewMd} class:active={!previewMd} onclick={() => (previewMd = false)}>Edit</button>
-            <button class="sm" aria-pressed={previewMd} class:active={previewMd} onclick={() => (previewMd = true)}>Preview</button>
+          <span style="font-weight:600;font-size:var(--text-sm);">{i18n.t(isBug ? "wiz.descMdBug" : "wiz.descMd")}</span>
+          <div class="seg" role="group" aria-label={i18n.t("common.viewMode")}>
+            <button class="sm" aria-pressed={!previewMd} class:active={!previewMd} onclick={() => (previewMd = false)}>{i18n.t("action.edit")}</button>
+            <button class="sm" aria-pressed={previewMd} class:active={previewMd} onclick={() => (previewMd = true)}>{i18n.t("common.preview")}</button>
           </div>
         </div>
         {#if previewMd}
           <div class="card md-body md-preview-box">{@html renderMarkdown(todoMd)}</div>
         {:else}
-          <textarea rows="12" class="mono" bind:value={todoMd} placeholder="Describe what you want to build, constraints, and goals…"></textarea>
+          <textarea rows="12" class="mono" bind:value={todoMd} placeholder={i18n.t(isBug ? "wiz.descPhBug" : "wiz.descPh")}></textarea>
         {/if}
 
       {:else if step === 3}
         <div class="chat-box" bind:this={chatBoxEl} onscroll={handleChatScroll}>
           {#each chats as msg}
             <div class="chat-msg" class:user={msg.role === "user"}>
-              <div class="chat-role">{msg.role === "user" ? "You" : "grill-with-docs"}</div>
+              <div class="chat-role">{msg.role === "user" ? i18n.t("common.you") : chatRole}</div>
               {#if msg.reasoning}
                 <details class="thinking-box">
-                  <summary>thinking…</summary>
+                  <summary>{i18n.t("common.thinking")}</summary>
                   <pre class="stream-pre">{msg.reasoning}</pre>
                 </details>
               {/if}
@@ -373,14 +459,16 @@
           {/each}
           {#if busy}
             <div class="chat-msg streaming">
-              <div class="chat-role">grill-with-docs</div>
-              {#if streamReasoning}
+              <div class="chat-role">{chatRole}</div>
+              {#if streamUsingTools}
+                <div class="thinking-label">{i18n.t("wiz.usingTools")}</div>
+              {:else if streamReasoning}
                 <details class="thinking-box">
-                  <summary>thinking…</summary>
+                  <summary>{i18n.t("common.thinking")}</summary>
                   <pre class="stream-pre">{streamReasoning}</pre>
                 </details>
               {:else if !streamContent}
-                <div class="thinking-label">thinking…</div>
+                <div class="thinking-label">{i18n.t("common.thinking")}</div>
               {/if}
               {#if streamContent}
                 <div class="md-body">{@html renderMarkdown(streamContent)}</div>
@@ -392,23 +480,23 @@
           <textarea
             rows="2"
             bind:value={chatInput}
-            placeholder="Answer the questions or add clarifications (Ctrl+Enter to send)…"
+            placeholder={i18n.t("wiz.chatPh")}
             onkeydown={(e) => {
               if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) sendGrillMessage();
             }}
           ></textarea>
-          <button class="primary" disabled={busy || !chatInput.trim()} onclick={sendGrillMessage}>Send</button>
+          <button class="primary" disabled={busy || !chatInput.trim()} onclick={sendGrillMessage}>{i18n.t("wiz.send")}</button>
         </div>
 
       {:else if step === 4}
         <div class="md-toolbar">
-          <span style="font-weight:600;font-size:var(--text-sm);">Review & Refine Task (todo)</span>
+          <span style="font-weight:600;font-size:var(--text-sm);">{i18n.t(isBug ? "wiz.reviewTodoBug" : "wiz.reviewTodo")}</span>
           <div class="toolbar-actions">
-            <div class="seg" role="group" aria-label="View mode">
-              <button class="sm" aria-pressed={previewTodoReview} class:active={previewTodoReview} onclick={() => (previewTodoReview = true)}>Preview</button>
-              <button class="sm" aria-pressed={!previewTodoReview} class:active={!previewTodoReview} onclick={() => (previewTodoReview = false)}>Edit</button>
+            <div class="seg" role="group" aria-label={i18n.t("common.viewMode")}>
+              <button class="sm" aria-pressed={previewTodoReview} class:active={previewTodoReview} onclick={() => (previewTodoReview = true)}>{i18n.t("common.preview")}</button>
+              <button class="sm" aria-pressed={!previewTodoReview} class:active={!previewTodoReview} onclick={() => (previewTodoReview = false)}>{i18n.t("action.edit")}</button>
             </div>
-            <button class="sm" onclick={() => (step = 3)}>Repeat Step 3 (Grill)</button>
+            <button class="sm" onclick={() => (step = 3)}>{i18n.t("wiz.repeatGrill")}</button>
           </div>
         </div>
         {#if previewTodoReview}
@@ -419,14 +507,14 @@
 
       {:else if step === 5}
         <div class="gen-box card">
-          <p class="gen-title"><span class="spinner" aria-hidden="true"></span> <strong>Running <code>to-spec</code> skill…</strong></p>
+          <p class="gen-title"><span class="spinner" aria-hidden="true"></span> <strong>{i18n.t(isBug ? "wiz.runningBugReport" : "wiz.runningSpec")}</strong></p>
           {#if streamReasoning}
             <details class="thinking-box">
-              <summary>thinking…</summary>
+              <summary>{i18n.t("common.thinking")}</summary>
               <pre class="stream-pre">{streamReasoning}</pre>
             </details>
           {:else if !streamContent}
-            <div class="thinking-label">thinking…</div>
+            <div class="thinking-label">{i18n.t("common.thinking")}</div>
           {/if}
           {#if streamContent}
             <div class="md-body stream-scroll" bind:this={streamEl} onscroll={handleStreamScroll}>{@html renderMarkdown(streamContent)}</div>
@@ -435,13 +523,13 @@
 
       {:else if step === 6}
         <div class="md-toolbar">
-          <span style="font-weight:600;font-size:var(--text-sm);">Review & Edit Specification</span>
+          <span style="font-weight:600;font-size:var(--text-sm);">{i18n.t(isBug ? "wiz.reviewBugReport" : "wiz.reviewSpec")}</span>
           <div class="toolbar-actions">
-            <div class="seg" role="group" aria-label="View mode">
-              <button class="sm" aria-pressed={previewSpecReview} class:active={previewSpecReview} onclick={() => (previewSpecReview = true)}>Preview</button>
-              <button class="sm" aria-pressed={!previewSpecReview} class:active={!previewSpecReview} onclick={() => (previewSpecReview = false)}>Edit</button>
+            <div class="seg" role="group" aria-label={i18n.t("common.viewMode")}>
+              <button class="sm" aria-pressed={previewSpecReview} class:active={previewSpecReview} onclick={() => (previewSpecReview = true)}>{i18n.t("common.preview")}</button>
+              <button class="sm" aria-pressed={!previewSpecReview} class:active={!previewSpecReview} onclick={() => (previewSpecReview = false)}>{i18n.t("action.edit")}</button>
             </div>
-            <button class="sm" onclick={() => (step = 3)}>Repeat Step 3 (Grill)</button>
+            <button class="sm" onclick={() => (step = 3)}>{i18n.t("wiz.repeatGrill")}</button>
           </div>
         </div>
         {#if previewSpecReview}
@@ -452,14 +540,14 @@
 
       {:else if step === 7}
         <div class="gen-box card">
-          <p class="gen-title"><span class="spinner" aria-hidden="true"></span> <strong>Running <code>to-tickets</code> skill…</strong></p>
+          <p class="gen-title"><span class="spinner" aria-hidden="true"></span> <strong>{i18n.t(isBug ? "wiz.runningFixTicket" : "wiz.runningTickets")}</strong></p>
           {#if streamReasoning}
             <details class="thinking-box">
-              <summary>thinking…</summary>
+              <summary>{i18n.t("common.thinking")}</summary>
               <pre class="stream-pre">{streamReasoning}</pre>
             </details>
           {:else if !streamContent}
-            <div class="thinking-label">thinking…</div>
+            <div class="thinking-label">{i18n.t("common.thinking")}</div>
           {/if}
           {#if streamContent}
             <pre class="stream-pre stream-scroll" bind:this={streamEl} onscroll={handleStreamScroll}>{streamContent}</pre>
@@ -468,8 +556,8 @@
 
       {:else if step === 8}
         <div class="md-toolbar">
-          <span style="font-weight:600;font-size:var(--text-sm);">Review Subtasks ({task?.subtasks?.length ?? 0})</span>
-          <button class="sm danger" disabled={busy} onclick={clearAllAndRepeatGrill}>Delete All & Repeat Step 3</button>
+          <span style="font-weight:600;font-size:var(--text-sm);">{i18n.t("wiz.reviewSubtasks", { n: task?.subtasks?.length ?? 0 })}</span>
+          <button class="sm danger" disabled={busy} onclick={clearAllAndRepeatGrill}>{i18n.t("wiz.deleteAllRepeat")}</button>
         </div>
 
         <div class="sub-list">
@@ -478,9 +566,24 @@
               {#if editingSubId === sub.id}
                 <input type="text" bind:value={editSubTitle} />
                 <textarea rows="3" class="mono" bind:value={editSubTodo}></textarea>
+                <label class="field sub-field">
+                  {i18n.t("wiz.acceptanceEdit")}
+                  <textarea rows="3" class="mono" bind:value={editSubCriteria}></textarea>
+                </label>
+                {#if (task?.subtasks?.length ?? 0) > 1}
+                  <fieldset class="sub-field blockers">
+                    <legend>{i18n.t("wiz.blockedBy")}</legend>
+                    {#each (task?.subtasks ?? []).filter((o) => o.id !== sub.id) as other}
+                      <label class="check">
+                        <input type="checkbox" checked={editSubBlockedBy.includes(other.id)} onchange={() => toggleBlocker(other.id)} />
+                        {other.code}
+                      </label>
+                    {/each}
+                  </fieldset>
+                {/if}
                 <div style="display:flex;gap:8px;margin-top:6px;">
-                  <button class="sm primary" onclick={() => saveSubtaskEdit(sub.id)}>Save</button>
-                  <button class="sm" onclick={() => (editingSubId = null)}>Cancel</button>
+                  <button class="sm primary" onclick={() => saveSubtaskEdit(sub.id)}>{i18n.t("action.save")}</button>
+                  <button class="sm" onclick={() => (editingSubId = null)}>{i18n.t("action.cancel")}</button>
                 </div>
               {:else}
                 <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
@@ -492,13 +595,27 @@
                         editingSubId = sub.id;
                         editSubTitle = sub.title;
                         editSubTodo = sub.todoMd;
+                        editSubCriteria = sub.acceptanceCriteria.join("\n");
+                        editSubBlockedBy = [...sub.blockedBy];
                       }}
-                    >Edit</button>
-                    <button class="sm danger" onclick={() => deleteSubtask(sub.id)}>Delete</button>
+                    >{i18n.t("action.edit")}</button>
+                    <button class="sm danger" onclick={() => deleteSubtask(sub.id)}>{i18n.t("action.delete")}</button>
                   </div>
+                </div>
+                <div class="sub-blocked">
+                  {i18n.t("wiz.blockedBy")}:
+                  {sub.blockedBy.length ? blockerCodes(sub.blockedBy) : i18n.t("wiz.blockedByNone")}
                 </div>
                 {#if sub.todoMd}
                   <div class="md-body sub-md">{@html renderMarkdown(sub.todoMd)}</div>
+                {/if}
+                {#if sub.acceptanceCriteria.length}
+                  <div class="sub-md">
+                    <strong>{i18n.t("task.acceptance")}</strong>
+                    <ul class="sub-criteria">
+                      {#each sub.acceptanceCriteria as ac}<li>{ac}</li>{/each}
+                    </ul>
+                  </div>
                 {/if}
               {/if}
             </div>
@@ -506,20 +623,24 @@
         </div>
 
         <div class="card" style="margin-top:var(--sp-3);display:flex;flex-direction:column;gap:8px;">
-          <strong style="font-size:var(--text-xs);color:var(--ink-2);">Add Subtask</strong>
-          <input type="text" bind:value={newSubTitle} placeholder="Subtask title" />
-          <textarea rows="2" class="mono" bind:value={newSubTodo} placeholder="What to build end-to-end"></textarea>
-          <div><button class="sm" onclick={addSubtask} disabled={!newSubTitle.trim()}>+ Add Subtask</button></div>
+          <strong style="font-size:var(--text-xs);color:var(--ink-2);">{i18n.t("wiz.addSubtask")}</strong>
+          <input type="text" bind:value={newSubTitle} placeholder={i18n.t("wiz.subTitlePh")} />
+          <textarea rows="2" class="mono" bind:value={newSubTodo} placeholder={i18n.t("wiz.subTodoPh")}></textarea>
+          <div><button class="sm" onclick={addSubtask} disabled={!newSubTitle.trim()}>{i18n.t("wiz.addSubtaskBtn")}</button></div>
         </div>
 
       {:else if step === 9}
         <div class="empty-state" style="border-style:solid;">
-          <h3 style="margin-top:0;color:var(--ink-0);">Task Ready: {task?.code} — {task?.title}</h3>
-          <p>{task?.subtasks?.length ?? 0} subtask(s) prepared. The task is currently saved as <strong>New (Draft)</strong>.</p>
-          <p>The system will only execute it once you move it to <strong>Todo</strong>.</p>
+          <h3 style="margin-top:0;color:var(--ink-0);">{i18n.t("wiz.ready", { code: task?.code ?? "", title: task?.title ?? "" })}</h3>
+          <p>
+            {task?.subtasks?.length
+              ? i18n.t("wiz.readySubtasks", { n: task.subtasks.length })
+              : i18n.t("wiz.readyNoSubtasks")}
+          </p>
+          <p>{i18n.t("wiz.readyHint")}</p>
           <div style="display:flex;gap:10px;justify-content:center;margin-top:var(--sp-4);">
-            <button disabled={busy} onclick={() => finishWizard(false)}>Save as New (Draft)</button>
-            <button class="primary" disabled={busy} onclick={() => finishWizard(true)}>Save & Move to Todo</button>
+            <button disabled={busy} onclick={() => finishWizard(false)}>{i18n.t("wiz.saveDraft")}</button>
+            <button class="primary" disabled={busy} onclick={() => finishWizard(true)}>{i18n.t("wiz.saveTodo")}</button>
           </div>
         </div>
       {/if}
@@ -528,29 +649,32 @@
     <div class="modal-foot">
       <div>
         {#if step === 2}
-          <button onclick={() => (step = 1)}>← Back</button>
+          <button onclick={() => (step = 1)}>{i18n.t("wiz.back")}</button>
         {:else if step === 4}
-          <button onclick={() => (step = 3)}>← Back to Grill</button>
+          <button onclick={() => (step = 3)}>{i18n.t("wiz.backGrill")}</button>
         {:else if step === 6}
-          <button onclick={() => (step = 4)}>← Back to Todo</button>
+          <button onclick={() => (step = 4)}>{i18n.t("wiz.backTodo")}</button>
         {:else if step === 8}
-          <button onclick={() => (step = 6)}>← Back to Spec</button>
+          <button onclick={() => (step = 6)}>{i18n.t("wiz.backSpec")}</button>
         {/if}
       </div>
       <div style="display:flex;gap:8px;">
-        <button class="ghost" onclick={onClose}>Close</button>
+        <button class="ghost" onclick={onClose}>{i18n.t("action.close")}</button>
         {#if step === 1}
-          <button class="primary" disabled={!title.trim()} onclick={() => (step = 2)}>Next: Task Text →</button>
+          <button class="primary" disabled={!title.trim()} onclick={() => (step = 2)}>{i18n.t("wiz.nextText")}</button>
         {:else if step === 2}
-          <button class="primary" disabled={busy || !todoMd.trim()} onclick={startGrill}>Start Step 3: Grill with Docs →</button>
+          <button class="primary" disabled={busy || !todoMd.trim()} onclick={startGrill}>{i18n.t(isBug ? "wiz.startBugIntake" : "wiz.startGrill")}</button>
         {:else if step === 3}
-          <button class="primary" disabled={busy || chats.length === 0} onclick={finalizeGrill}>Finalize Grill & Rewrite Task →</button>
+          <button class="primary" disabled={busy || chats.length === 0} onclick={finalizeGrill}>{i18n.t("wiz.finalizeGrill")}</button>
         {:else if step === 4}
-          <button class="primary" disabled={busy} onclick={runToSpec}>Next: Generate Spec (to-spec) →</button>
+          {#if !isBug}
+            <button disabled={busy} onclick={skipToFinish} title={i18n.t("wiz.skipSpecHint")}>{i18n.t("wiz.skipSpec")}</button>
+          {/if}
+          <button class="primary" disabled={busy} onclick={runToSpec}>{i18n.t(isBug ? "wiz.nextBugReport" : "wiz.nextSpec")}</button>
         {:else if step === 6}
-          <button class="primary" disabled={busy} onclick={runToTickets}>Next: Create Subtasks (to-tickets) →</button>
+          <button class="primary" disabled={busy} onclick={runToTickets}>{i18n.t(isBug ? "wiz.nextFixTicket" : "wiz.nextTickets")}</button>
         {:else if step === 8}
-          <button class="primary" onclick={() => (step = 9)}>Next: Finish →</button>
+          <button class="primary" onclick={() => (step = 9)}>{i18n.t("wiz.nextFinish")}</button>
         {/if}
       </div>
     </div>
@@ -559,19 +683,21 @@
 
 <style>
   .wizard-panel { width: min(980px, 100%); }
-  .stepper { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 8px; }
-  .step-pill {
-    font-size: 0.7rem;
-    padding: 2px 7px;
-    border-radius: var(--radius-pill);
-    background: var(--bg-subtle);
-    color: var(--ink-2);
-    border: 1px solid var(--border-subtle);
-  }
-  .step-pill.active { background: var(--accent-soft); color: var(--accent); border-color: var(--accent-line); font-weight: 600; }
-  .step-pill.done { background: var(--ok-soft); color: var(--ok); border-color: var(--ok-line); }
+  .stepper { margin-top: var(--sp-2); display: flex; flex-direction: column; gap: 6px; min-width: min(420px, 60vw); }
+  .step-now { display: flex; align-items: baseline; gap: var(--sp-2); font-size: var(--text-sm); }
+  .step-count { color: var(--ink-3); font-variant-numeric: tabular-nums; }
+  .step-label { color: var(--ink-1); font-weight: 600; }
+  .step-track { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(9, 1fr); gap: 3px; }
+  .step-seg { height: 4px; border-radius: var(--radius-pill); background: var(--bg-subtle); }
+  .step-seg.done { background: var(--accent-line); }
+  .step-seg.active { background: var(--accent); }
   .form-grid { display: flex; flex-direction: column; gap: var(--sp-3); }
   .row-2 { display: grid; grid-template-columns: 1fr 1fr; gap: var(--sp-3); }
+  @media (max-width: 640px) {
+    .row-2 { grid-template-columns: 1fr; }
+    .stepper { min-width: 0; }
+  }
+  .field-hint { font-size: var(--text-xs); font-weight: 400; color: var(--ink-2); }
   .md-toolbar { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: var(--sp-2); }
   .toolbar-actions { display: flex; align-items: center; gap: 8px; }
   .seg { display: flex; gap: 4px; }
@@ -593,6 +719,12 @@
   .sub-list { display: flex; flex-direction: column; gap: var(--sp-2); }
   .sub-item { padding: var(--sp-3); }
   .sub-md { margin-top: 6px; font-size: var(--text-xs); color: var(--ink-2); }
+  .sub-blocked { margin-top: 4px; font-size: var(--text-xs); color: var(--ink-2); }
+  .sub-criteria { margin: 4px 0 0; padding-left: 18px; }
+  .sub-field { margin-top: 6px; }
+  .blockers { border: 1px solid var(--border-subtle); border-radius: var(--radius-sm); padding: 6px 10px; display: flex; flex-wrap: wrap; gap: 10px; font-size: var(--text-xs); }
+  .blockers legend { padding: 0 4px; color: var(--ink-2); }
+  .check { display: inline-flex; align-items: center; gap: 4px; }
   .sub-md :global(p:first-child) { margin-top: 0; }
   .sub-md :global(p:last-child) { margin-bottom: 0; }
 </style>

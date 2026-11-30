@@ -26,6 +26,10 @@
   --accent-ink: #14100e;
   --accent-soft: rgba(228, 125, 84, 0.14);
   --accent-line: rgba(228, 125, 84, 0.38);
+  /* Disabled primary: neutral, so it never reads as an available orange action. */
+  --accent-disabled-bg: #2a2f38;
+  --accent-disabled-ink: #7d8798;
+  --accent-disabled-border: #353d4b;
 
   --ok: #5bc088;
   --ok-soft: rgba(91, 192, 136, 0.14);
@@ -70,6 +74,9 @@
   --accent-ink: #ffffff;
   --accent-soft: rgba(191, 78, 37, 0.1);
   --accent-line: rgba(191, 78, 37, 0.32);
+  --accent-disabled-bg: #ebe8e1;
+  --accent-disabled-ink: #7b818b;
+  --accent-disabled-border: #d9d4ca;
 
   --ok: #1f7446;
   --ok-soft: rgba(31, 116, 70, 0.1);

@@ -93,6 +93,12 @@ button.primary:hover:not(:disabled) {
   background: var(--accent-hover);
   border-color: var(--accent-hover);
 }
+button.primary:disabled {
+  opacity: 1;
+  background: var(--accent-disabled-bg);
+  border-color: var(--accent-disabled-border);
+  color: var(--accent-disabled-ink);
+}
 button.danger {
   background: var(--danger-soft);
   border-color: var(--danger-line);
@@ -293,9 +299,11 @@ label.field {
   background: rgba(10, 12, 16, 0.62);
   backdrop-filter: blur(3px);
   display: flex;
-  align-items: center;
+  /* Anchored to the top, not centred: a modal whose content grows (wizard steps, inspector tabs)
+     must not jump up and down. */
+  align-items: flex-start;
   justify-content: center;
-  padding: var(--sp-4);
+  padding: clamp(var(--sp-4), 8vh, 72px) var(--sp-4) var(--sp-4);
   z-index: 100;
   animation: pf-fade 140ms ease;
 }
@@ -309,7 +317,8 @@ label.field {
   border-radius: var(--radius-lg);
   box-shadow: var(--shadow-md);
   width: min(920px, 100%);
-  max-height: 92vh;
+  /* Fits under the top offset of .modal-backdrop. */
+  max-height: calc(100vh - clamp(var(--sp-4), 8vh, 72px) - var(--sp-4));
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -354,4 +363,17 @@ label.field {
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
   }
+}
+
+/* Visually hidden, still announced by screen readers. */
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
 }

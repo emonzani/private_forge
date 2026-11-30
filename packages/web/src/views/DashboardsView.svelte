@@ -235,12 +235,12 @@
         <option value={360}>Last 6h</option>
         <option value={1440}>Last 24h</option>
       </select>
-      <button class="sm" onclick={load}><Icon name="refresh" size={13} /> {i18n.t("action.refresh")}</button>
+      <button class="sm" onclick={load}><Icon name="refresh" size={12} /> {i18n.t("action.refresh")}</button>
     </div>
   </header>
 
   {#if error}
-    <div class="error-banner" role="alert"><Icon name="alert" size={15} /> <span>{error}</span></div>
+    <div class="error-banner" role="alert"><Icon name="alert" size={14} /> <span>{error}</span></div>
   {/if}
 
   {#if data}
@@ -742,8 +742,6 @@
     font-size: var(--text-xs);
     color: var(--ink-2);
     font-weight: 600;
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
     white-space: nowrap;
   }
   .kpi-val {
@@ -820,9 +818,7 @@
   th {
     color: var(--ink-2);
     font-weight: 600;
-    text-transform: uppercase;
-    font-size: 0.7rem;
-    letter-spacing: 0.04em;
+    font-size: var(--text-xs);
   }
   .mono {
     font-family: var(--font-mono);

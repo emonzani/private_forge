@@ -41,9 +41,13 @@
   /** Draft task currently driven by the wizard: only its `wizard:*` LLM tokens are streamed into the modal. */
   let wizardTaskId = $state<string | null>(null);
 
+  /** True between a tool call and the next model tokens (the wizard grill reading the repo). */
+  let streamUsingTools = $state(false);
+
   function resetStream() {
     streamContent = "";
     streamReasoning = "";
+    streamUsingTools = false;
   }
 
   let es: EventSource | null = null;
@@ -99,6 +103,16 @@
     tasks = await api<Task[]>(`/api/v1/projects/${activeProjectId}/tasks`);
   }
 
+  // A running pipeline emits bursts of task.* events; coalesce them into one board reload.
+  let reloadTimer: ReturnType<typeof setTimeout> | null = null;
+  function scheduleTaskReload() {
+    if (reloadTimer) return;
+    reloadTimer = setTimeout(() => {
+      reloadTimer = null;
+      void loadTasks();
+    }, 400);
+  }
+
   function connectSse() {
     es?.close();
     es = new EventSource("/api/v1/events");
@@ -124,6 +138,17 @@
           }
           const delta = String(parsed.data.delta ?? "");
           const kind = String(parsed.data.kind ?? "content");
+          // A tool call ends the current model round: the next tokens belong to a new answer, so the
+          // bubble restarts instead of gluing the intermediate "I'll read X" text to the final reply.
+          if (kind === "tool_call") {
+            streamUsingTools = true;
+            return;
+          }
+          if (streamUsingTools) {
+            streamUsingTools = false;
+            streamContent = "";
+            streamReasoning = "";
+          }
           if (kind === "reasoning") {
             streamReasoning += delta;
           } else if (kind === "content") {
@@ -133,7 +158,7 @@
           parsed.type.startsWith("task.") &&
           (!parsed.projectId || parsed.projectId === activeProjectId)
         ) {
-          void loadTasks();
+          scheduleTaskReload();
         } else if (parsed.type.startsWith("run.")) {
           liveTick++;
         } else if (parsed.type === "project.updated") {
@@ -154,7 +179,10 @@
   }
 
   onMount(initAuth);
-  onDestroy(() => es?.close());
+  onDestroy(() => {
+    es?.close();
+    if (reloadTimer) clearTimeout(reloadTimer);
+  });
 </script>
 
 {#if loading}
@@ -202,7 +230,7 @@
           aria-current={page === "kanban" ? "page" : undefined}
           onclick={() => (page = "kanban")}
         >
-          <Icon name="kanban" size={15} />
+          <Icon name="kanban" size={14} />
           {i18n.t("nav.kanban")}
         </button>
         <button
@@ -210,7 +238,7 @@
           aria-current={page === "runs" ? "page" : undefined}
           onclick={() => (page = "runs")}
         >
-          <Icon name="trajectory" size={15} />
+          <Icon name="trajectory" size={14} />
           {i18n.t("nav.runs")}
         </button>
         <button
@@ -218,7 +246,7 @@
           aria-current={page === "dashboards" ? "page" : undefined}
           onclick={() => (page = "dashboards")}
         >
-          <Icon name="dashboard" size={15} />
+          <Icon name="dashboard" size={14} />
           {i18n.t("nav.dashboards")}
         </button>
 
@@ -228,7 +256,7 @@
           aria-current={page === "glossary" ? "page" : undefined}
           onclick={() => (page = "glossary")}
         >
-          <Icon name="book" size={15} />
+          <Icon name="book" size={14} />
           {i18n.t("nav.glossary")}
         </button>
         <button
@@ -236,7 +264,7 @@
           aria-current={page === "adrs" ? "page" : undefined}
           onclick={() => (page = "adrs")}
         >
-          <Icon name="adr" size={15} />
+          <Icon name="adr" size={14} />
           {i18n.t("nav.adrs")}
         </button>
         <button
@@ -244,7 +272,7 @@
           aria-current={page === "retros" ? "page" : undefined}
           onclick={() => (page = "retros")}
         >
-          <Icon name="retro" size={15} />
+          <Icon name="retro" size={14} />
           {i18n.t("nav.retros")}
         </button>
 
@@ -254,7 +282,7 @@
           aria-current={page === "projects" ? "page" : undefined}
           onclick={() => (page = "projects")}
         >
-          <Icon name="folder" size={15} />
+          <Icon name="folder" size={14} />
           {i18n.t("nav.projects")}
         </button>
         <button
@@ -262,7 +290,7 @@
           aria-current={page === "llm" ? "page" : undefined}
           onclick={() => (page = "llm")}
         >
-          <Icon name="cpu" size={15} />
+          <Icon name="cpu" size={14} />
           {i18n.t("nav.llm")}
         </button>
         {#if user.role === "admin"}
@@ -271,7 +299,7 @@
             aria-current={page === "users" ? "page" : undefined}
             onclick={() => (page = "users")}
           >
-            <Icon name="users" size={15} />
+            <Icon name="users" size={14} />
             {i18n.t("nav.users")}
           </button>
         {/if}
@@ -306,7 +334,7 @@
               onclick={() => i18n.setLang(i18n.lang === "en" ? "it" : "en")}
               aria-label="Switch language"
             >
-              <Icon name="globe" size={13} />
+              <Icon name="globe" size={12} />
               {i18n.lang.toUpperCase()}
             </button>
           </div>
@@ -357,7 +385,7 @@
               style="margin-top:8px;"
               onclick={() => (page = "projects")}
             >
-              <Icon name="plus" size={15} />
+              <Icon name="plus" size={14} />
               {i18n.t("action.newProject")}
             </button>
           </div>
@@ -384,6 +412,7 @@
       project={activeProject}
       {streamContent}
       {streamReasoning}
+      {streamUsingTools}
       onResetStream={resetStream}
       onTaskBound={(id) => (wizardTaskId = id)}
       onClose={() => {
@@ -448,10 +477,8 @@
     flex: 1;
   }
   .nav-group {
-    font-size: 0.68rem;
-    font-weight: 700;
-    text-transform: uppercase;
-    letter-spacing: 0.06em;
+    font-size: var(--text-xs);
+    font-weight: 600;
     color: var(--ink-3);
     padding: 12px 10px 4px;
   }
@@ -572,17 +599,39 @@
 
   @media (max-width: 820px) {
     .shell {
-      grid-template-columns: 1fr;
+      /* minmax(0, …): the nowrap nav row must scroll, not widen the page. */
+      grid-template-columns: minmax(0, 1fr);
     }
     .sidebar {
       border-right: 0;
       border-bottom: 1px solid var(--border-subtle);
       gap: var(--sp-3);
     }
+    /* One scrollable row of destinations instead of three wrapped rows above the content. */
     .nav-list {
       flex-direction: row;
-      flex-wrap: wrap;
+      flex-wrap: nowrap;
+      overflow-x: auto;
       gap: 4px;
+      margin: 0 calc(-1 * var(--sp-4));
+      padding: 0 var(--sp-4) 2px;
+      scrollbar-width: none;
+    }
+    .nav-list::-webkit-scrollbar {
+      display: none;
+    }
+    .nav-list button {
+      flex: 0 0 auto;
+      white-space: nowrap;
+    }
+    .side-foot {
+      flex-direction: row;
+      align-items: center;
+      justify-content: space-between;
+      gap: var(--sp-3);
+    }
+    .user-meta {
+      display: none;
     }
     .nav-group {
       display: none;

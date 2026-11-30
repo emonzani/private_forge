@@ -232,10 +232,35 @@ export async function createWorktree(opts: {
   return wtDir;
 }
 
+function samePath(a: string, b: string): boolean {
+  const na = resolve(a);
+  const nb = resolve(b);
+  return process.platform === "win32" ? na.toLowerCase() === nb.toLowerCase() : na === nb;
+}
+
+/** True when `wt` is a linked worktree of `repo` (excludes the main working tree itself). */
+async function isRegisteredWorktree(repo: string, wt: string): Promise<boolean> {
+  if (samePath(repo, wt)) return false;
+  try {
+    const { stdout } = await runGit(repo, ["worktree", "list", "--porcelain"]);
+    return stdout
+      .split(/\r?\n/)
+      .filter((l) => l.startsWith("worktree "))
+      .some((l) => samePath(l.slice("worktree ".length), wt));
+  } catch {
+    return false;
+  }
+}
+
 export async function removeWorktree(repoDir: string, worktreePath: string): Promise<void> {
   const repo = resolve(repoDir);
   const wt = resolve(worktreePath);
   if (!existsSync(wt)) return;
+  // Never delete a directory that git does not list as a worktree of this repo.
+  if (!(await isRegisteredWorktree(repo, wt))) {
+    await runGit(repo, ["worktree", "prune"]).catch(() => {});
+    return;
+  }
   // Unlink pre-linked node_modules junction/symlink first so removal never traverses into main repo
   const nm = resolve(wt, "node_modules");
   try {
@@ -297,6 +322,21 @@ export async function executeMerge(opts: {
     const { policy } = opts;
 
     if (policy.target === "local" || policy.target === "remote-direct") {
+      // The merge runs in the user's working directory: refuse if tracked files have uncommitted
+      // changes, so the abort/reset below can only ever discard merge debris, never user work.
+      const { stdout: dirty } = await runGit(repo, ["status", "--porcelain", "--untracked-files=no"]);
+      if (dirty) {
+        throw new Error(
+          `Working directory ${repo} has uncommitted changes; commit or stash them, then approve the merge again.`,
+        );
+      }
+      const { stdout: originalRef } = await runGit(repo, ["rev-parse", "--abbrev-ref", "HEAD"]);
+      const { stdout: originalSha } = await runGit(repo, ["rev-parse", "HEAD"]);
+      const restoreOriginal = async () => {
+        if (originalRef === baseBranch) return;
+        await runGit(repo, ["checkout", originalRef === "HEAD" ? originalSha : originalRef]).catch(() => {});
+      };
+
       await runGit(repo, ["checkout", baseBranch]);
       try {
         if (policy.strategy === "squash") {
@@ -326,13 +366,18 @@ export async function executeMerge(opts: {
       } catch (err) {
         await runGit(repo, ["merge", "--abort"]).catch(() => {});
         await runGit(repo, ["reset", "--hard", "HEAD"]).catch(() => {});
+        await restoreOriginal();
         throw new Error(`Merge conflict or failure: ${err instanceof Error ? err.message : String(err)}`);
       }
 
       const { stdout: sha } = await runGit(repo, ["rev-parse", "HEAD"]);
 
-      if (policy.target === "remote-direct") {
-        await runGit(repo, ["push", "origin", baseBranch]);
+      try {
+        if (policy.target === "remote-direct") {
+          await runGit(repo, ["push", "origin", baseBranch]);
+        }
+      } finally {
+        await restoreOriginal();
       }
 
       if (policy.deleteBranch) {

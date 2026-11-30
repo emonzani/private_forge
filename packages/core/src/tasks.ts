@@ -6,6 +6,15 @@ import type { ProjectService } from "./projects.ts";
 
 export type TaskStatus = "new" | "todo" | "in_progress" | "review" | "completed" | "retro" | "done" | "cancelled";
 export type TaskPriority = "urgent" | "high" | "medium" | "low";
+export type TaskType = "feature" | "bug" | "refactor" | "chore";
+export const TASK_TYPES: TaskType[] = ["feature", "bug", "refactor", "chore"];
+
+function assertTaskType(type: unknown): TaskType {
+  if (!TASK_TYPES.includes(type as TaskType)) {
+    throw badRequest(`Invalid task type "${String(type)}" (expected ${TASK_TYPES.join("|")})`);
+  }
+  return type as TaskType;
+}
 
 export interface Task {
   id: string;
@@ -15,6 +24,7 @@ export interface Task {
   title: string;
   status: TaskStatus;
   paused: boolean;
+  type: TaskType;
   priority: TaskPriority;
   labels: string[];
   baseBranch: string | null;
@@ -68,6 +78,7 @@ function toTask(r: Record<string, unknown>): Task {
     title: String(r.title),
     status: r.status as TaskStatus,
     paused: Boolean(r.paused),
+    type: (r.type as TaskType) ?? "feature",
     priority: r.priority as TaskPriority,
     labels: Array.isArray(r.labels) ? (r.labels as string[]) : [],
     baseBranch: (r.base_branch as string | null) ?? null,
@@ -138,6 +149,7 @@ export class TaskService {
     projectId: string;
     parentId?: string | null;
     title: string;
+    type?: TaskType;
     priority?: TaskPriority;
     labels?: string[];
     baseBranch?: string | null;
@@ -151,6 +163,7 @@ export class TaskService {
     createdBy?: string | null;
   }): Promise<Task> {
     if (!input.title?.trim()) throw badRequest("Task title is required");
+    let type: TaskType = input.type === undefined ? "feature" : assertTaskType(input.type);
     const safeBaseBranch = input.baseBranch?.trim() ? assertSafeGitRef(input.baseBranch, "base branch") : null;
 
     let code: string;
@@ -163,6 +176,7 @@ export class TaskService {
       if (parent.parentId) {
         throw badRequest("Subtasks cannot be nested more than one level");
       }
+      if (input.type === undefined) type = parent.type;
       const existingRows = await this.db.query<{ code: string }>(`select code from tasks where parent_id = $1`, [input.parentId]);
       let maxIdx = 0;
       for (const r of existingRows) {
@@ -182,8 +196,8 @@ export class TaskService {
     await this.db.query(
       `insert into tasks (
          id, project_id, parent_id, code, title, status, priority, labels, base_branch,
-         extra_files, todo_md, spec_md, acceptance_criteria, blocked_by, wizard_step, board_order, created_by
-       ) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)`,
+         extra_files, todo_md, spec_md, acceptance_criteria, blocked_by, wizard_step, board_order, created_by, type
+       ) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)`,
       [
         id,
         input.projectId,
@@ -202,6 +216,7 @@ export class TaskService {
         input.wizardStep ?? 1,
         boardOrder,
         input.createdBy ?? null,
+        type,
       ],
     );
 
@@ -217,6 +232,7 @@ export class TaskService {
       title: string;
       status: TaskStatus;
       paused: boolean;
+      type: TaskType;
       priority: TaskPriority;
       labels: string[];
       baseBranch: string | null;
@@ -245,13 +261,15 @@ export class TaskService {
           : null
         : cur.baseBranch;
     const nextMergeResult = patch.mergeResult !== undefined ? patch.mergeResult : cur.mergeResult;
+    const nextType = patch.type !== undefined ? assertTaskType(patch.type) : cur.type;
+    if (patch.blockedBy !== undefined) await this.assertSiblingBlockers(cur, patch.blockedBy);
 
     await this.db.query(
       `update tasks set
          title = $2, status = $3, paused = $4, priority = $5, labels = $6, base_branch = $7,
          feature_branch = $8, worktree_path = $9, extra_files = $10, todo_md = $11, spec_md = $12,
          acceptance_criteria = $13, blocked_by = $14, wizard_step = $15, review_feedback = $16,
-         merge_status = $17, merge_result = $18, board_order = $19, attempt = $20, updated_at = now()
+         merge_status = $17, merge_result = $18, board_order = $19, attempt = $20, type = $21, updated_at = now()
        where id = $1`,
       [
         id,
@@ -274,6 +292,7 @@ export class TaskService {
         nextMergeResult === null ? null : asJson(nextMergeResult),
         patch.boardOrder ?? cur.boardOrder,
         patch.attempt ?? cur.attempt,
+        nextType,
       ],
     );
 
@@ -286,6 +305,17 @@ export class TaskService {
     const updated = await this.get(id);
     this.events.emit({ type: "task.updated", projectId: cur.projectId, taskId: id, data: { task: updated } });
     return updated;
+  }
+
+  /** A subtask can only be blocked by other subtasks of the same parent. */
+  private async assertSiblingBlockers(cur: Task, blockedBy: string[]): Promise<void> {
+    if (!Array.isArray(blockedBy)) throw badRequest("blockedBy must be an array of task ids");
+    if (blockedBy.length === 0) return;
+    if (!cur.parentId) throw badRequest("Only subtasks can be blocked by other subtasks");
+    const rows = await this.db.query<{ id: string }>(`select id from tasks where parent_id = $1 and id <> $2`, [cur.parentId, cur.id]);
+    const siblings = new Set(rows.map((r) => r.id));
+    const invalid = blockedBy.filter((b) => !siblings.has(b));
+    if (invalid.length) throw badRequest(`blockedBy must reference sibling subtasks (invalid: ${invalid.join(", ")})`);
   }
 
   async delete(id: string): Promise<void> {

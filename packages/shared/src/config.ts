@@ -35,6 +35,27 @@ export interface AppConfig {
   defaultLlmKind: string;
   webDir: string;
   skillsDir: string;
+  /** OS sandbox for agent `bash` calls; defaults to DEFAULT_SANDBOX_CONFIG when omitted. */
+  sandbox?: SandboxConfig;
+}
+
+const SANDBOX_MODES: SandboxMode[] = ["auto", "strict", "off"];
+const SANDBOX_BACKENDS: SandboxBackend[] = ["auto", "bwrap", "win-restricted", "win-appcontainer", "seatbelt", "none"];
+
+function loadSandboxConfig(): SandboxConfig {
+  const mode = (process.env.SANDBOX_MODE || DEFAULT_SANDBOX_CONFIG.mode) as SandboxMode;
+  const backend = (process.env.SANDBOX_BACKEND || DEFAULT_SANDBOX_CONFIG.backend) as SandboxBackend;
+  if (!SANDBOX_MODES.includes(mode)) throw new Error(`Invalid SANDBOX_MODE "${mode}" (expected ${SANDBOX_MODES.join("|")})`);
+  if (!SANDBOX_BACKENDS.includes(backend)) {
+    throw new Error(`Invalid SANDBOX_BACKEND "${backend}" (expected ${SANDBOX_BACKENDS.join("|")})`);
+  }
+  const net = process.env.SANDBOX_ALLOW_NETWORK;
+  return {
+    ...DEFAULT_SANDBOX_CONFIG,
+    mode,
+    backend,
+    allowNetwork: net === undefined || net === "" ? DEFAULT_SANDBOX_CONFIG.allowNetwork : !/^(0|false|no|off)$/i.test(net),
+  };
 }
 
 /** Loads .env if present (without overwriting already-set process.env vars). */
@@ -63,10 +84,11 @@ export function loadConfig(cwd = process.cwd()): AppConfig {
     databaseUrl: process.env.DATABASE_URL || "pglite://./data/pglite",
     dataDir: resolve(cwd, process.env.DATA_DIR || "./data"),
     masterKey: process.env.MASTER_KEY || "",
-    defaultLlmUrl: process.env.DEFAULT_LLM_URL || "http://localhost:8000",
+    defaultLlmUrl: process.env.DEFAULT_LLM_URL || "http://127.0.0.1:8000",
     defaultLlmName: process.env.DEFAULT_LLM_NAME || "Local llama.cpp",
     defaultLlmKind: process.env.DEFAULT_LLM_KIND || "llamacpp",
     webDir: resolve(cwd, process.env.WEB_DIR || "packages/web/dist"),
     skillsDir: resolve(cwd, process.env.SKILLS_DIR || "skills"),
+    sandbox: loadSandboxConfig(),
   };
 }

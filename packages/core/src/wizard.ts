@@ -2,6 +2,7 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { isAbsolute, relative, resolve } from "node:path";
 import { LLM_PRIORITY, type ChatMessage, type ChatRequest, type ChatResponse, type LlmService } from "@pforge/llm";
 import { badRequest } from "@pforge/shared";
+import { buildWizardTools, executeWizardTool } from "./agent.ts";
 import type { KnowledgeService } from "./knowledge.ts";
 import type { ProjectService } from "./projects.ts";
 import type { SkillRegistry } from "./skills.ts";
@@ -9,6 +10,38 @@ import type { Task, TaskChatMessage, TaskService } from "./tasks.ts";
 
 const NO_TOOLS_DIRECTIVE =
   "CRITICAL: You have NO tools in this step. NEVER emit `<tool_call>`, `<function=...>`, `<parameter=...>`, or any XML tool tags, and NEVER attempt to call read_file, bash, or terminal. All repository context, glossary, ADRs, and docs available to you are already provided below. Produce the final requested output directly.";
+
+const GRILL_MAX_TOOL_ROUNDS = 8;
+
+/** grill-with-docs: answer from the code, record resolved terms inline, ADRs only past all three gates. */
+const GRILL_TOOLS_DIRECTIVE = [
+  "You can read the repository with `list_files`, `read_file` and `grep`, and the project documentation with `docs_read`. When the code can answer a question, read the code and state the answer instead of asking the user. Ask the user only about intent and decisions.",
+  "Private Forge keeps the glossary and ADRs in its database, not in `GLOSSARY.md` or `docs/adr/`: never write those files. The moment a domain term is resolved, record it with `glossary_upsert` (pure vocabulary, no implementation detail, no spec prose). Record a decision with `adr_create` only if it is hard to reverse, surprising without context, and a real trade-off; most sessions need few or no ADRs.",
+  "Use tools sparingly (a few reads per turn), then reply to the user in plain Markdown. Never emit tool-call XML in your reply.",
+].join("\n");
+
+/** to-spec: the seams are agreed with the user before the spec is written, so the grill closes them. */
+const GRILL_SEAMS_DIRECTIVE =
+  "Before you declare shared understanding, propose the test seams for this change (prefer existing seams and the highest seam that can test it; as few as possible) and ask the user to confirm or adjust them. The spec will use the seams confirmed here.";
+
+/** Bug intake for Step 3: gathers what Phase 1 of `diagnosing-bugs` needs instead of a design tree. */
+const BUG_GRILL_DIRECTIVE =
+  "This task is a BUG. Do not design a solution. Interview the user to pin down what the `diagnosing-bugs` feedback loop will need: the exact observed symptom (error text, wrong output, timing), the expected behaviour, minimal reproduction steps and inputs, environment and version, the last known-good state (commit, release or config) if any, how the failure can be observed automatically (test, command, endpoint, log), and whether it is deterministic or intermittent. Ask numbered questions (❓ **Q1**, ❓ **Q2**, ...) each with your best guess (➡️). Flag it if the report is still unconfirmed or ambiguous.";
+
+const BUG_REPORT_TEMPLATE = [
+  "## Symptom",
+  "## Expected behaviour",
+  "## Reproduction (steps, inputs, environment)",
+  "## How to observe it automatically",
+  "## Last known-good state",
+  "## Determinism (always / intermittent, rate)",
+  "## Suspected area (files, modules) — unverified",
+  "## Done when",
+  "- The original reproduction no longer fails.",
+  "- A regression test at a correct seam fails before the fix and passes after, or the missing seam is documented.",
+  "- No `[DEBUG-` instrumentation or throwaway harness remains.",
+  "- The commit message states the confirmed root-cause hypothesis.",
+].join("\n");
 
 function hasHallucinatedToolCall(text: string): boolean {
   return /<tool_call\b|<function\s*=/i.test(text);
@@ -27,6 +60,8 @@ function stripToolCallXml(text: string): string {
  * - Step 3: Interactive `grill-with-docs` chat + rewrite `todo_md`
  * - Step 5: `to-spec` specification generation
  * - Step 7: `to-tickets` vertical-slice subtask generation
+ * For `bug` tasks, Step 3 is a bug intake, Step 5 writes a bug report and Step 7 creates one
+ * "diagnose and fix" subtask that the pipeline runs with the `diagnosing-bugs` skill.
  */
 export class WizardService {
   constructor(
@@ -117,12 +152,53 @@ export class WizardService {
     return res;
   }
 
+  /**
+   * Chat turn with read-only repo tools plus glossary/ADR recording, so the grill answers from the code
+   * what the code can answer and records resolved terms as they happen. Only the final answer is returned.
+   */
+  private async chatWithRepoTools(req: ChatRequest, projectId: string, workDir: string): Promise<ChatResponse> {
+    const tools = buildWizardTools();
+    const messages: ChatMessage[] = [...req.messages];
+    const readDocs = () => this.projects.readProjectDocs(projectId, 10_000);
+    for (let round = 0; round < GRILL_MAX_TOOL_ROUNDS; round++) {
+      const res = await this.llm.chat({ ...req, messages, tools });
+      if (!res.toolCalls.length) {
+        const content = hasHallucinatedToolCall(res.content) ? stripToolCallXml(res.content) : res.content;
+        if (content.trim()) return { ...res, content };
+        break;
+      }
+      messages.push({ role: "assistant", content: res.content || null, tool_calls: res.toolCalls });
+      for (const tc of res.toolCalls) {
+        let args: Record<string, unknown> = {};
+        try {
+          args = tc.function.arguments ? (JSON.parse(tc.function.arguments) as Record<string, unknown>) : {};
+        } catch {
+          args = {};
+        }
+        const output = await executeWizardTool(tc.function.name, args, {
+          workDir,
+          dataDir: "",
+          projectId,
+          knowledge: this.knowledge,
+          readDocs,
+        });
+        messages.push({ role: "tool", tool_call_id: tc.id, name: tc.function.name, content: output });
+      }
+    }
+    // Out of tool rounds (or empty answer): ask for the reply with what was gathered, no tools attached.
+    return this.chatNoTools({
+      ...req,
+      messages: [...messages, { role: "user", content: `${NO_TOOLS_DIRECTIVE}\nReply to the user now with what you have gathered.` }],
+    });
+  }
+
   /** Step 3: Start or continue the interactive `grill-with-docs` chat. */
   async grillChat(taskId: string, userMessage?: string): Promise<{ message: TaskChatMessage; history: TaskChatMessage[] }> {
     const task = await this.tasks.get(taskId);
     const project = await this.projects.get(task.projectId);
     const ctx = await this.buildProjectContext(task.projectId, task.extraFiles);
     const skillPrompt = this.skills.compose("grill-with-docs");
+    const isBug = task.type === "bug";
 
     if (userMessage && userMessage.trim()) {
       await this.tasks.addChat(task.id, task.projectId, "user", userMessage.trim(), null, "grill");
@@ -135,29 +211,38 @@ export class WizardService {
         content: [
           skillPrompt,
           "You are conducting Step 3 (grill-with-docs) of Private Forge's task creation wizard.",
-          NO_TOOLS_DIRECTIVE,
-          "Start immediately with Round 1 of the grilling interview: ask focused, numbered design-tree questions (❓ **Q1**, ❓ **Q2**, ...) each with your recommended answer (➡️) so the user can confirm or adjust.",
+          GRILL_TOOLS_DIRECTIVE,
+          isBug
+            ? BUG_GRILL_DIRECTIVE
+            : "Start immediately with Round 1 of the grilling interview: ask focused, numbered design-tree questions (❓ **Q1**, ❓ **Q2**, ...) each with your recommended answer (➡️) so the user can confirm or adjust.",
+          isBug ? "" : GRILL_SEAMS_DIRECTIVE,
           "Also call out any glossary conflicts, vague terms, or candidate ADRs.",
           "When all branches of the design tree are resolved, tell the user you have reached shared understanding and they can click 'Finalize Grill & Rewrite Task'.",
           ctx,
-        ].join("\n\n"),
+        ]
+          .filter(Boolean)
+          .join("\n\n"),
       },
       {
         role: "user",
-        content: `Task Title: ${task.title}\nPriority: ${task.priority}\nLabels: ${task.labels.join(", ") || "none"}\nBase Branch: ${task.baseBranch || project.mainBranch}\n\nInitial Task Description (todo):\n${task.todoMd || "(empty)"}`,
+        content: `Task Title: ${task.title}\nType: ${task.type}\nPriority: ${task.priority}\nLabels: ${task.labels.join(", ") || "none"}\nBase Branch: ${task.baseBranch || project.mainBranch}\n\nInitial Task Description (todo):\n${task.todoMd || "(empty)"}`,
       },
       ...history.map((m) => ({ role: m.role, content: m.content })),
     ];
 
-    const res = await this.chatNoTools({
-      endpointId: project.llmEndpointId ?? undefined,
-      messages,
-      priority: LLM_PRIORITY.INTERACTIVE,
-      purpose: "wizard:grill-with-docs",
-      projectId: task.projectId,
-      taskId: task.id,
-      temperature: 0.4,
-    });
+    const res = await this.chatWithRepoTools(
+      {
+        endpointId: project.llmEndpointId ?? undefined,
+        messages,
+        priority: LLM_PRIORITY.INTERACTIVE,
+        purpose: "wizard:grill-with-docs",
+        projectId: task.projectId,
+        taskId: task.id,
+        temperature: 0.4,
+      },
+      task.projectId,
+      project.workingDir,
+    );
 
     const saved = await this.tasks.addChat(task.id, task.projectId, "assistant", res.content, res.reasoning || null, "grill");
     if (task.wizardStep < 3) {
@@ -181,7 +266,9 @@ export class WizardService {
           role: "system",
           content: [
             NO_TOOLS_DIRECTIVE,
-            "Synthesize the original task description and the grill-with-docs Q&A into a crisp, complete, unambiguous Markdown task description (todo). Use the project glossary terminology. Return ONLY the rewritten Markdown task description.",
+            task.type === "bug"
+              ? `Synthesize the original bug description and the Q&A into a crisp, factual Markdown bug report. Keep only what the user stated or confirmed and write "unknown" for anything missing. Do not propose a fix. Use the project glossary terminology. Use these sections:\n${BUG_REPORT_TEMPLATE}\nReturn ONLY the Markdown bug report.`
+              : "Synthesize the original task description and the grill-with-docs Q&A into a crisp, complete, unambiguous Markdown task description (todo). Use the project glossary terminology. Return ONLY the rewritten Markdown task description.",
           ].join("\n\n"),
         },
         {
@@ -205,7 +292,9 @@ export class WizardService {
     if (!task.todoMd.trim()) throw badRequest("Task description (todo) is required before generating a spec");
     const project = await this.projects.get(task.projectId);
     const ctx = await this.buildProjectContext(task.projectId, task.extraFiles);
-    const skillPrompt = this.skills.compose("to-spec");
+    const isBug = task.type === "bug";
+    // Bugs skip `to-spec`: the "spec" is a bug report shaped for the diagnosing-bugs feedback loop.
+    const skillPrompt = this.skills.compose(isBug ? "diagnosing-bugs" : "to-spec");
     const history = await this.tasks.listChats(task.id);
     const transcript = history.map((m) => `${m.role}: ${m.content}`).join("\n\n");
 
@@ -217,7 +306,9 @@ export class WizardService {
           content: [
             skillPrompt,
             NO_TOOLS_DIRECTIVE,
-            "Do NOT ask questions and do NOT attempt to inspect or read files. Output ONLY the complete Markdown Specification following the <spec-template>.",
+            isBug
+              ? `The skill above is reference only: the pipeline agent runs it later. Do NOT diagnose or propose a fix now. Do NOT ask questions and do NOT attempt to inspect or read files. Output ONLY a Markdown bug report with these sections, filled from the refined description and notes (write "unknown" where nothing was stated):\n${BUG_REPORT_TEMPLATE}`
+              : "Do NOT ask questions and do NOT attempt to inspect or read files. Use the test seams the user confirmed in the grill notes. If no seams were confirmed there, put your proposal under a heading `Seams (unconfirmed: review before approving)`. Record only decisions the user made; do not invent content to fill a section. Output ONLY the complete Markdown Specification following the <spec-template>.",
             ctx,
           ].join("\n\n"),
         },
@@ -227,7 +318,7 @@ export class WizardService {
         },
       ],
       priority: LLM_PRIORITY.INTERACTIVE,
-      purpose: "wizard:to-spec",
+      purpose: isBug ? "wizard:bug-report" : "wizard:to-spec",
       projectId: task.projectId,
       taskId: task.id,
       temperature: 0.25,
@@ -242,6 +333,8 @@ export class WizardService {
     if (!task.specMd.trim() && !task.todoMd.trim()) {
       throw badRequest("Specification or task description is required before generating subtasks");
     }
+    if (task.type === "bug") return this.createBugTicket(task);
+
     const project = await this.projects.get(task.projectId);
     const ctx = await this.buildProjectContext(task.projectId, task.extraFiles);
     const skillPrompt = this.skills.compose("to-tickets");
@@ -255,6 +348,7 @@ export class WizardService {
             skillPrompt,
             NO_TOOLS_DIRECTIVE,
             "Break this specification into vertical-slice tracer-bullet subtasks.",
+            "Each subtask runs in one fresh agent session, so size it to fit one. If the whole change fits in one session, return exactly ONE ticket. Every ticket must be demoable or verifiable on its own; merge any that are not. Put prefactoring first. Do not put file paths or line numbers in ticket bodies. Each acceptance criterion must be checkable and false at the starting commit.",
             "Return ONLY a valid JSON array (no markdown fence needed, or inside ```json ... ```) of objects with shape:",
             `[{"title": "short title", "todoMd": "what to build end-to-end", "acceptanceCriteria": ["criterion 1", "criterion 2"], "blockedBy": []}]`,
             "Where `blockedBy` is an array of 0-based indices (as strings like \"0\", \"1\") of earlier tickets in this array that must complete first.",
@@ -302,7 +396,35 @@ export class WizardService {
 
     return this.tasks.update(task.id, { wizardStep: 8 }, "wizard");
   }
+
+  /**
+   * Bugs are not sliced with `to-tickets`: `diagnosing-bugs` is one loop (reproduce → fix → clean up),
+   * so the bug becomes a single subtask that the pipeline runs with that skill.
+   */
+  private async createBugTicket(task: Task): Promise<Task> {
+    await this.tasks.clearSubtasks(task.id);
+    await this.tasks.create({
+      projectId: task.projectId,
+      parentId: task.id,
+      title: `Diagnose and fix: ${task.title}`,
+      type: "bug",
+      priority: task.priority,
+      todoMd: task.specMd || task.todoMd,
+      acceptanceCriteria: BUG_ACCEPTANCE_CRITERIA,
+      status: "todo",
+      createdBy: task.createdBy,
+    });
+    return this.tasks.update(task.id, { wizardStep: 8 }, "wizard");
+  }
 }
+
+export const BUG_ACCEPTANCE_CRITERIA = [
+  "A named feedback-loop command reproduces the reported symptom before any fix",
+  "The original reproduction no longer fails after the fix",
+  "A regression test at a correct seam fails before the fix and passes after, or the missing seam is documented",
+  "No [DEBUG- instrumentation or throwaway harness remains",
+  "The commit message states the confirmed root-cause hypothesis",
+];
 
 function parseTicketsJson(raw: string): Array<{ title: string; todoMd: string; acceptanceCriteria?: string[]; blockedBy?: string[] }> {
   const cleaned = raw

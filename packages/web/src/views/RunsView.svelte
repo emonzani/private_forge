@@ -179,12 +179,12 @@
           <button class="sm" aria-pressed={statusFilter === f} class:active={statusFilter === f} onclick={() => (statusFilter = f as typeof statusFilter)}>{f}</button>
         {/each}
       </div>
-      <button class="sm" onclick={() => load(true)}><Icon name="refresh" size={13} /> {i18n.t("action.refresh")}</button>
+      <button class="sm" onclick={() => load(true)}><Icon name="refresh" size={12} /> {i18n.t("action.refresh")}</button>
     </div>
   </header>
 
   {#if error}
-    <div class="error-banner" role="alert"><Icon name="alert" size={15} /> <span>{error}</span></div>
+    <div class="error-banner" role="alert"><Icon name="alert" size={14} /> <span>{error}</span></div>
   {/if}
 
   <div class="runs-layout">
@@ -222,7 +222,7 @@
             <span class="badge {badgeClass(detail.status)}">{detail.status}</span>
             <strong>{detail.taskCode} — {detail.taskTitle}</strong>
             <span class="badge accent">{detail.stage}</span>
-            {#if detail.branch}<span class="badge info mono"><Icon name="branch" size={11} /> {detail.branch}</span>{/if}
+            {#if detail.branch}<span class="badge info mono"><Icon name="branch" size={12} /> {detail.branch}</span>{/if}
             <span class="muted mono tabular">{fmtDuration(detail.startedAt, detail.finishedAt)}</span>
           </div>
           {#if detail.status === "running"}
@@ -231,7 +231,7 @@
         </div>
 
         {#if detail.error}
-          <div class="error-banner" role="alert" style="margin-bottom:var(--sp-3);"><Icon name="alert" size={15} /> <span>{detail.error}</span></div>
+          <div class="error-banner" role="alert" style="margin-bottom:var(--sp-3);"><Icon name="alert" size={14} /> <span>{detail.error}</span></div>
         {/if}
 
         {#if runDiff?.available && runDiff.diff}
@@ -299,7 +299,7 @@
               </details>
             </div>
           {:else}
-            <div class="empty-state">Waiting for first checkpoint…</div>
+            <div class="empty-state">{detail.status === "running" ? "Waiting for first checkpoint…" : "No checkpoints were recorded for this run."}</div>
           {/each}
         </div>
       {:else}
@@ -335,7 +335,8 @@
     align-items: stretch;
     gap: 5px;
   }
-  .run-item.active { border-color: var(--accent-line); background: var(--accent-soft); }
+  .run-item:hover { border-color: var(--border-strong); }
+  .run-item.active { border-color: var(--accent-line); background: var(--bg-hover); box-shadow: inset 3px 0 0 var(--accent); }
   .run-row { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
   .run-title { font-size: var(--text-sm); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .detail-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: var(--sp-4); padding-bottom: var(--sp-3); border-bottom: 1px solid var(--border-subtle); }

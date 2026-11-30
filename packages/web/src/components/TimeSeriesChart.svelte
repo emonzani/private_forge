@@ -57,7 +57,8 @@
           { stroke: axisStroke, grid: { stroke: gridStroke } },
         ],
         scales: { x: { time: true } },
-        legend: { show: true },
+        // Static legend (series names only): live values showed "--" until hover; with live off uPlot also drops the x entry.
+        legend: { show: true, live: false },
       },
       data,
       hostEl,
@@ -109,5 +110,10 @@
   .chart-host {
     width: 100%;
     overflow: hidden;
+  }
+  .chart-host :global(.u-legend) {
+    font-size: var(--text-xs);
+    color: var(--ink-2);
+    margin-top: var(--sp-1);
   }
 </style>

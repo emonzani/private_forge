@@ -16,6 +16,8 @@ import {
 export type GlobalRole = "admin" | "member";
 export type ProjectRole = "viewer" | "contributor" | "maintainer" | "owner";
 
+const DUMMY_PASSWORD_HASH = hashPassword("pforge-timing-equalizer");
+
 const ROLE_RANK: Record<ProjectRole, number> = {
   viewer: 1,
   contributor: 2,
@@ -79,7 +81,7 @@ export class AuthService {
   }
 
   async createUser(input: { username: string; displayName: string; password: string; role?: GlobalRole }): Promise<User> {
-    const username = input.username.trim().toLowerCase();
+    const username = String(input.username ?? "").trim().toLowerCase();
     if (!/^[a-z0-9._-]{3,32}$/.test(username)) {
       throw badRequest("Username must be 3-32 characters (a-z, 0-9, ., _, -)");
     }
@@ -94,7 +96,7 @@ export class AuthService {
     const role: GlobalRole = input.role ?? "member";
     await this.db.query(
       `insert into users (id, username, display_name, password_hash, role) values ($1, $2, $3, $4, $5)`,
-      [id, username, input.displayName.trim() || username, hash, role],
+      [id, username, String(input.displayName ?? "").trim() || username, hash, role],
     );
     const row = await this.db.one<UserRow>(`select * from users where id = $1`, [id]);
     return toUser(row!);
@@ -163,7 +165,9 @@ export class AuthService {
     }
 
     const row = await this.db.one<UserRow>(`select * from users where username = $1`, [key]);
-    if (!row || !row.active || !verifyPassword(password, row.password_hash)) {
+    // Always run scrypt, even for unknown users, so response time does not reveal which usernames exist.
+    const passwordOk = verifyPassword(password, row?.password_hash ?? DUMMY_PASSWORD_HASH);
+    if (!row || !row.active || !passwordOk) {
       const prevCount = fail && (fail.until === 0 || fail.until > now) ? fail.count : 0;
       const count = prevCount + 1;
       const lockout = count >= 5 ? now + 60_000 : 0;

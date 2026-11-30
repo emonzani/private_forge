@@ -6,5 +6,6 @@ packages/web/.svelte-kit/
 *.log
 .DS_Store
 Thumbs.db
+packages/core/.pf-sandbox-bin/
 skills/*
 !skills/.gitkeep
