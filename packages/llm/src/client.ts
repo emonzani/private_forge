@@ -236,6 +236,7 @@ export async function streamChatCompletion(opts: {
       if (!payload || payload === "[DONE]") return;
 
       let parsed: {
+        error?: { message?: string } | string;
         choices?: Array<{ delta?: StreamDelta; finish_reason?: string | null }>;
         usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
         timings?: { prompt_n?: number; predicted_n?: number };
@@ -244,6 +245,12 @@ export async function streamChatCompletion(opts: {
         parsed = JSON.parse(payload);
       } catch {
         return;
+      }
+
+      // Servers report failures after the headers are sent (HTTP 200) as an error event: an empty answer would look like success.
+      if (parsed.error) {
+        const detail = typeof parsed.error === "string" ? parsed.error : (parsed.error.message ?? JSON.stringify(parsed.error));
+        throw new Error(`LLM stream error: ${detail.slice(0, 400)}`);
       }
 
       if (parsed.usage) {

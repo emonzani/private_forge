@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy, onMount } from "svelte";
+  import { onDestroy } from "svelte";
   import uPlot from "uplot";
   import "uplot/dist/uPlot.min.css";
 
@@ -24,7 +24,6 @@
 
   let hostEl: HTMLDivElement | undefined = $state();
   let plot: uPlot | null = null;
-  let ro: ResizeObserver | null = null;
 
   function render() {
     if (!hostEl) return;
@@ -65,14 +64,13 @@
     );
   }
 
-  onMount(() => {
-    render();
-    if (hostEl && typeof ResizeObserver !== "undefined") {
-      ro = new ResizeObserver(() => {
-        if (plot && hostEl) plot.setSize({ width: Math.max(260, hostEl.clientWidth - 4), height });
-      });
-      ro.observe(hostEl);
-    }
+  // The host only exists once there are two samples, which can be long after mount.
+  $effect(() => {
+    if (!hostEl || typeof ResizeObserver === "undefined") return;
+    const host = hostEl;
+    const ro = new ResizeObserver(() => plot?.setSize({ width: Math.max(240, host.clientWidth - 4), height }));
+    ro.observe(host);
+    return () => ro.disconnect();
   });
 
   $effect(() => {
@@ -82,7 +80,6 @@
   });
 
   onDestroy(() => {
-    ro?.disconnect();
     plot?.destroy();
   });
 </script>

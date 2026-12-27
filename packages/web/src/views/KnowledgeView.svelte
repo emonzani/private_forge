@@ -55,6 +55,7 @@
   let filteredProject = $derived(projectTerms.filter(matchesSearch));
 
   async function load() {
+    const projectId = project?.id;
     error = "";
     try {
       globalTerms = await api<GlossaryTerm[]>("/api/v1/glossary");
@@ -64,6 +65,7 @@
           api<Adr[]>(`/api/v1/projects/${project.id}/adrs`),
           api<Retrospective[]>(`/api/v1/projects/${project.id}/retros`),
         ]);
+        if (projectId !== project?.id) return;
         projectTerms = pt;
         adrs = a;
         retros = r;
@@ -190,21 +192,37 @@
     }
   }
 
-  async function updateAdrStatus(id: string, status: Adr["status"]) {
-    await api(`/api/v1/adrs/${id}`, { method: "PATCH", body: { status } });
-    await load();
+  async function updateAdrStatus(a: Adr, select: HTMLSelectElement) {
+    error = "";
+    try {
+      await api(`/api/v1/adrs/${a.id}`, { method: "PATCH", body: { status: select.value } });
+      await load();
+    } catch (err) {
+      select.value = a.status;
+      error = err instanceof Error ? err.message : String(err);
+    }
   }
 
   async function deleteAdr(a: Adr) {
     if (!confirm(`Delete ADR-${String(a.number).padStart(4, "0")} "${a.title}"?`)) return;
-    await api(`/api/v1/adrs/${a.id}`, { method: "DELETE" });
-    await load();
+    error = "";
+    try {
+      await api(`/api/v1/adrs/${a.id}`, { method: "DELETE" });
+      await load();
+    } catch (err) {
+      error = err instanceof Error ? err.message : String(err);
+    }
   }
 
   async function deleteRetro(r: Retrospective) {
     if (!confirm(`Delete retrospective "${r.title}"?`)) return;
-    await api(`/api/v1/retros/${r.id}`, { method: "DELETE" });
-    await load();
+    error = "";
+    try {
+      await api(`/api/v1/retros/${r.id}`, { method: "DELETE" });
+      await load();
+    } catch (err) {
+      error = err instanceof Error ? err.message : String(err);
+    }
   }
 </script>
 
@@ -296,7 +314,7 @@
               <strong style="margin-left:8px;">{a.title}</strong>
             </div>
             <div class="row-actions">
-              <select value={a.status} aria-label={`Status for ADR-${a.number}`} onchange={(e) => updateAdrStatus(a.id, (e.target as HTMLSelectElement).value as Adr["status"])} style="width:auto;">
+              <select value={a.status} aria-label={`Status for ADR-${a.number}`} onchange={(e) => updateAdrStatus(a, e.currentTarget)} style="width:auto;">
                 <option value="proposed">proposed</option>
                 <option value="accepted">accepted</option>
                 <option value="deprecated">deprecated</option>

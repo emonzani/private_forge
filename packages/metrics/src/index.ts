@@ -123,6 +123,20 @@ export class MetricsService {
     }
   }
 
+  /** At most 360 evenly spaced samples of the window, always including the newest one. */
+  private recentSamples(category: "host" | "llm", minutes: number): Promise<Array<{ ts: unknown; data: unknown }>> {
+    return this.db.query<{ ts: unknown; data: unknown }>(
+      `select ts, data from (
+         select ts, data, row_number() over (order by ts desc) as rn, count(*) over () as total
+         from metric_samples
+         where category = $1 and ts > now() - ($2 || ' minutes')::interval
+       ) s
+       where (rn - 1) % greatest(1, ceil(total / 360.0)::int) = 0
+       order by ts asc`,
+      [category, minutes],
+    );
+  }
+
   async getOverview(minutes = 120, allowedProjectIds: Set<string> | "all" = "all"): Promise<{
     host: HostSnapshot;
     processMem: { rssMb: number; heapUsedMb: number; heapTotalMb: number };
@@ -172,157 +186,83 @@ export class MetricsService {
 
     const [llmEndpoints, statusRows, runRows, purposeRows, projectRows, recentRuns, recentCalls, hostSamples, llmSamples] = await Promise.all([
       this.llm.listEndpoints(),
-      filterIds
-        ? this.db.query<{ status: string; c: string }>(
-            `select status, count(*)::text as c from tasks where parent_id is null and project_id = any($1) group by status`,
-            [filterIds],
-          )
-        : this.db.query<{ status: string; c: string }>(`select status, count(*)::text as c from tasks where parent_id is null group by status`),
-      filterIds
-        ? this.db.query<{ status: string; c: string }>(
-            `select status, count(*)::text as c from runs where project_id = any($1) group by status`,
-            [filterIds],
-          )
-        : this.db.query<{ status: string; c: string }>(`select status, count(*)::text as c from runs group by status`),
-      filterIds
-        ? this.db.query<{
-            purpose: string;
-            calls: string;
-            errors: string;
-            avg_ms: number;
-            avg_tps: number;
-            prompt_tokens: string;
-            completion_tokens: string;
-          }>(
-            `select
-               purpose,
-               count(*)::text as calls,
-               sum(case when status <> 'ok' then 1 else 0 end)::text as errors,
-               coalesce(avg(duration_ms), 0)::float as avg_ms,
-               coalesce(avg(tokens_per_sec), 0)::float as avg_tps,
-               coalesce(sum(prompt_tokens), 0)::text as prompt_tokens,
-               coalesce(sum(completion_tokens), 0)::text as completion_tokens
-             from llm_calls
-             where project_id = any($1)
-             group by purpose
-             order by count(*) desc
-             limit 20`,
-            [filterIds],
-          )
-        : this.db.query<{
-            purpose: string;
-            calls: string;
-            errors: string;
-            avg_ms: number;
-            avg_tps: number;
-            prompt_tokens: string;
-            completion_tokens: string;
-          }>(
-            `select
-               purpose,
-               count(*)::text as calls,
-               sum(case when status <> 'ok' then 1 else 0 end)::text as errors,
-               coalesce(avg(duration_ms), 0)::float as avg_ms,
-               coalesce(avg(tokens_per_sec), 0)::float as avg_tps,
-               coalesce(sum(prompt_tokens), 0)::text as prompt_tokens,
-               coalesce(sum(completion_tokens), 0)::text as completion_tokens
-             from llm_calls
-             group by purpose
-             order by count(*) desc
-             limit 20`,
-          ),
-      filterIds
-        ? this.db.query<{
-            id: string;
-            name: string;
-            code_prefix: string;
-            total_tasks: string;
-            done_tasks: string;
-            active_tasks: string;
-            adrs: string;
-            retros: string;
-            glossary_terms: string;
-            tokens: string;
-          }>(
-            `select
-               p.id, p.name, p.code_prefix,
-               (select count(*)::text from tasks t where t.project_id = p.id and t.parent_id is null) as total_tasks,
-               (select count(*)::text from tasks t where t.project_id = p.id and t.parent_id is null and t.status = 'done') as done_tasks,
-               (select count(*)::text from tasks t where t.project_id = p.id and t.parent_id is null and t.status in ('todo','in_progress','review','completed','retro')) as active_tasks,
-               (select count(*)::text from adrs a where a.project_id = p.id) as adrs,
-               (select count(*)::text from retrospectives r where r.project_id = p.id) as retros,
-               (select count(*)::text from glossary_terms g where g.project_id = p.id) as glossary_terms,
-               (select coalesce(sum(c.prompt_tokens + c.completion_tokens), 0)::text from llm_calls c where c.project_id = p.id) as tokens
-             from projects p
-             where p.archived = false and p.id = any($1)
-             order by p.created_at desc`,
-            [filterIds],
-          )
-        : this.db.query<{
-            id: string;
-            name: string;
-            code_prefix: string;
-            total_tasks: string;
-            done_tasks: string;
-            active_tasks: string;
-            adrs: string;
-            retros: string;
-            glossary_terms: string;
-            tokens: string;
-          }>(
-            `select
-               p.id, p.name, p.code_prefix,
-               (select count(*)::text from tasks t where t.project_id = p.id and t.parent_id is null) as total_tasks,
-               (select count(*)::text from tasks t where t.project_id = p.id and t.parent_id is null and t.status = 'done') as done_tasks,
-               (select count(*)::text from tasks t where t.project_id = p.id and t.parent_id is null and t.status in ('todo','in_progress','review','completed','retro')) as active_tasks,
-               (select count(*)::text from adrs a where a.project_id = p.id) as adrs,
-               (select count(*)::text from retrospectives r where r.project_id = p.id) as retros,
-               (select count(*)::text from glossary_terms g where g.project_id = p.id) as glossary_terms,
-               (select coalesce(sum(c.prompt_tokens + c.completion_tokens), 0)::text from llm_calls c where c.project_id = p.id) as tokens
-             from projects p
-             where p.archived = false
-             order by p.created_at desc`,
-          ),
-      filterIds
-        ? this.db.query<Record<string, unknown>>(
-            `select r.*, t.code as task_code, t.title as task_title, p.name as project_name
-             from runs r
-             join tasks t on t.id = r.task_id
-             join projects p on p.id = r.project_id
-             where r.project_id = any($1)
-             order by r.started_at desc limit 30`,
-            [filterIds],
-          )
-        : this.db.query<Record<string, unknown>>(
-            `select r.*, t.code as task_code, t.title as task_title, p.name as project_name
-             from runs r
-             join tasks t on t.id = r.task_id
-             join projects p on p.id = r.project_id
-             order by r.started_at desc limit 30`,
-          ),
-      filterIds
-        ? this.db.query<Record<string, unknown>>(
-            `select c.*, e.name as endpoint_name
-             from llm_calls c
-             left join llm_endpoints e on e.id = c.endpoint_id
-             where c.project_id = any($1)
-             order by c.created_at desc limit 40`,
-            [filterIds],
-          )
-        : this.db.query<Record<string, unknown>>(
-            `select c.*, e.name as endpoint_name
-             from llm_calls c
-             left join llm_endpoints e on e.id = c.endpoint_id
-             order by c.created_at desc limit 40`,
-          ),
-      this.db.query<{ ts: unknown; data: unknown }>(
-        `select ts, data from metric_samples where category = 'host' and ts > now() - ($1 || ' minutes')::interval order by ts asc limit 360`,
-        [minutes],
+      this.db.query<{ status: string; c: string }>(
+        `select status, count(*)::text as c from tasks where parent_id is null and ($1::text[] is null or project_id = any($1::text[])) group by status`,
+        [filterIds],
       ),
-      this.db.query<{ ts: unknown; data: unknown }>(
-        `select ts, data from metric_samples where category = 'llm' and ts > now() - ($1 || ' minutes')::interval order by ts asc limit 360`,
-        [minutes],
+      this.db.query<{ status: string; c: string }>(
+        `select status, count(*)::text as c from runs where ($1::text[] is null or project_id = any($1::text[])) group by status`,
+        [filterIds],
       ),
+      this.db.query<{
+        purpose: string;
+        calls: string;
+        errors: string;
+        avg_ms: number;
+        avg_tps: number;
+        prompt_tokens: string;
+        completion_tokens: string;
+      }>(
+        `select
+           purpose,
+           count(*)::text as calls,
+           sum(case when status <> 'ok' then 1 else 0 end)::text as errors,
+           coalesce(avg(duration_ms), 0)::float as avg_ms,
+           coalesce(avg(tokens_per_sec), 0)::float as avg_tps,
+           coalesce(sum(prompt_tokens), 0)::text as prompt_tokens,
+           coalesce(sum(completion_tokens), 0)::text as completion_tokens
+         from llm_calls
+         where ($1::text[] is null or project_id = any($1::text[]))
+         group by purpose
+         order by count(*) desc
+         limit 20`,
+        [filterIds],
+      ),
+      this.db.query<{
+        id: string;
+        name: string;
+        code_prefix: string;
+        total_tasks: string;
+        done_tasks: string;
+        active_tasks: string;
+        adrs: string;
+        retros: string;
+        glossary_terms: string;
+        tokens: string;
+      }>(
+        `select
+           p.id, p.name, p.code_prefix,
+           (select count(*)::text from tasks t where t.project_id = p.id and t.parent_id is null) as total_tasks,
+           (select count(*)::text from tasks t where t.project_id = p.id and t.parent_id is null and t.status = 'done') as done_tasks,
+           (select count(*)::text from tasks t where t.project_id = p.id and t.parent_id is null and t.status in ('todo','in_progress','review','completed','retro')) as active_tasks,
+           (select count(*)::text from adrs a where a.project_id = p.id) as adrs,
+           (select count(*)::text from retrospectives r where r.project_id = p.id) as retros,
+           (select count(*)::text from glossary_terms g where g.project_id = p.id) as glossary_terms,
+           (select coalesce(sum(c.prompt_tokens + c.completion_tokens), 0)::text from llm_calls c where c.project_id = p.id) as tokens
+         from projects p
+         where p.archived = false and ($1::text[] is null or p.id = any($1::text[]))
+         order by p.created_at desc`,
+        [filterIds],
+      ),
+      this.db.query<Record<string, unknown>>(
+        `select r.*, t.code as task_code, t.title as task_title, p.name as project_name
+         from runs r
+         join tasks t on t.id = r.task_id
+         join projects p on p.id = r.project_id
+         where ($1::text[] is null or r.project_id = any($1::text[]))
+         order by r.started_at desc limit 30`,
+        [filterIds],
+      ),
+      this.db.query<Record<string, unknown>>(
+        `select c.*, e.name as endpoint_name
+         from llm_calls c
+         left join llm_endpoints e on e.id = c.endpoint_id
+         where ($1::text[] is null or c.project_id = any($1::text[]))
+         order by c.created_at desc limit 40`,
+        [filterIds],
+      ),
+      this.recentSamples("host", minutes),
+      this.recentSamples("llm", minutes),
     ]);
 
     const taskCounts: Record<string, number> = {};

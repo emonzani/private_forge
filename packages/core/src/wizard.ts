@@ -1,12 +1,13 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { isAbsolute, relative, resolve } from "node:path";
+import { resolve } from "node:path";
 import { LLM_PRIORITY, type ChatMessage, type ChatRequest, type ChatResponse, type LlmService } from "@pforge/llm";
 import { badRequest } from "@pforge/shared";
-import { buildWizardTools, executeWizardTool } from "./agent.ts";
+import { buildWizardTools, executeWizardTool, INVALID_TOOL_ARGS, parseToolArgs } from "./agent.ts";
 import type { KnowledgeService } from "./knowledge.ts";
 import type { ProjectService } from "./projects.ts";
 import type { SkillRegistry } from "./skills.ts";
 import type { Task, TaskChatMessage, TaskService } from "./tasks.ts";
+import { resolveInWorkspace } from "./workspace-path.ts";
 
 const NO_TOOLS_DIRECTIVE =
   "CRITICAL: You have NO tools in this step. NEVER emit `<tool_call>`, `<function=...>`, `<parameter=...>`, or any XML tool tags, and NEVER attempt to call read_file, bash, or terminal. All repository context, glossary, ADRs, and docs available to you are already provided below. Produce the final requested output directly.";
@@ -86,16 +87,11 @@ export class WizardService {
     for (const rel of extraFiles.slice(0, 8)) {
       const clean = rel.trim().replace(/^[/\\]+/, "");
       if (!clean) continue;
-      const full = resolve(root, clean);
-      const r = relative(root, full);
-      if (isAbsolute(r) || r.startsWith("..") || r.split(/[/\\]/).includes(".git")) continue;
-      if (existsSync(full)) {
-        try {
-          const text = readFileSync(full, "utf8").slice(0, 6000);
-          extraContent.push(`### File: ${clean}\n\`\`\`\n${text}\n\`\`\``);
-        } catch {
-          /* skip */
-        }
+      try {
+        const text = readFileSync(resolveInWorkspace(root, clean), "utf8").slice(0, 6000);
+        extraContent.push(`### File: ${clean}\n\`\`\`\n${text}\n\`\`\``);
+      } catch {
+        /* missing, unreadable or outside the repository: skip */
       }
     }
 
@@ -169,19 +165,10 @@ export class WizardService {
       }
       messages.push({ role: "assistant", content: res.content || null, tool_calls: res.toolCalls });
       for (const tc of res.toolCalls) {
-        let args: Record<string, unknown> = {};
-        try {
-          args = tc.function.arguments ? (JSON.parse(tc.function.arguments) as Record<string, unknown>) : {};
-        } catch {
-          args = {};
-        }
-        const output = await executeWizardTool(tc.function.name, args, {
-          workDir,
-          dataDir: "",
-          projectId,
-          knowledge: this.knowledge,
-          readDocs,
-        });
+        const args = parseToolArgs(tc.function.arguments);
+        const output = args
+          ? await executeWizardTool(tc.function.name, args, { workDir, dataDir: "", projectId, knowledge: this.knowledge, readDocs })
+          : INVALID_TOOL_ARGS;
         messages.push({ role: "tool", tool_call_id: tc.id, name: tc.function.name, content: output });
       }
     }

@@ -216,7 +216,12 @@ export class LlmService {
     const row = await this.db.one<EndpointRow>(`select * from llm_endpoints where id = $1`, [endpointId]);
     if (!row) throw notFound("LLM endpoint not found");
     const apiKey = row.api_key_enc ? this.secrets.open(row.api_key_enc) : null;
-    const res = await probeEndpoint(row.id, row.base_url, row.kind, apiKey);
+    const res = await probeEndpoint(row.id, row.base_url, row.kind, apiKey, {
+      totalSlots: row.detected_slots,
+      nCtx: row.detected_ctx,
+      supportsTools: row.supports_tools,
+      supportsReasoning: row.supports_reasoning,
+    });
     this.latestProbes.set(row.id, res);
 
     const effSlots = row.max_concurrency ?? res.totalSlots;

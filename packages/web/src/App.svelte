@@ -100,7 +100,10 @@
       tasks = [];
       return;
     }
-    tasks = await api<Task[]>(`/api/v1/projects/${activeProjectId}/tasks`);
+    const projectId = activeProjectId;
+    const list = await api<Task[]>(`/api/v1/projects/${projectId}/tasks`);
+    // Another project may have been selected meanwhile: its board must not show these tasks.
+    if (projectId === activeProjectId) tasks = list;
   }
 
   // A running pipeline emits bursts of task.* events; coalesce them into one board reload.
@@ -116,8 +119,12 @@
   function connectSse() {
     es?.close();
     es = new EventSource("/api/v1/events");
+    let missedEvents = false;
     es.addEventListener("hello", () => {
       sseLive = true;
+      // Events sent while the stream was down are lost: catch up with one reload.
+      if (missedEvents) scheduleTaskReload();
+      missedEvents = false;
     });
     es.addEventListener("forge", (ev) => {
       try {
@@ -168,14 +175,29 @@
     });
     es.onerror = () => {
       sseLive = false;
+      missedEvents = true;
     };
   }
 
   async function logout() {
-    await api("/api/v1/auth/logout", { method: "POST", body: {} });
-    es?.close();
-    user = null;
-    setCsrfToken(null);
+    try {
+      await api("/api/v1/auth/logout", { method: "POST", body: {} });
+    } finally {
+      es?.close();
+      if (reloadTimer) clearTimeout(reloadTimer);
+      reloadTimer = null;
+      // The next user of this tab must not see the data of the previous one.
+      projects = [];
+      tasks = [];
+      activeProjectId = "";
+      selectedTaskId = null;
+      wizardOpen = false;
+      wizardTaskId = null;
+      page = "kanban";
+      resetStream();
+      user = null;
+      setCsrfToken(null);
+    }
   }
 
   onMount(initAuth);

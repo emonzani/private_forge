@@ -274,23 +274,33 @@
 
   async function saveSubtaskEdit(subId: string) {
     if (!task) return;
-    await api(`/api/v1/tasks/${subId}`, {
-      method: "PATCH",
-      body: {
-        title: editSubTitle,
-        todoMd: editSubTodo,
-        acceptanceCriteria: editSubCriteria.split("\n").map((s) => s.trim()).filter(Boolean),
-        blockedBy: editSubBlockedBy,
-      },
-    });
-    editingSubId = null;
-    task = await api<Task>(`/api/v1/tasks/${task.id}`);
+    error = "";
+    try {
+      await api(`/api/v1/tasks/${subId}`, {
+        method: "PATCH",
+        body: {
+          title: editSubTitle,
+          todoMd: editSubTodo,
+          acceptanceCriteria: editSubCriteria.split("\n").map((s) => s.trim()).filter(Boolean),
+          blockedBy: editSubBlockedBy,
+        },
+      });
+      editingSubId = null;
+      task = await api<Task>(`/api/v1/tasks/${task.id}`);
+    } catch (err) {
+      error = err instanceof Error ? err.message : String(err);
+    }
   }
 
   async function deleteSubtask(subId: string) {
     if (!task) return;
-    await api(`/api/v1/tasks/${subId}`, { method: "DELETE" });
-    task = await api<Task>(`/api/v1/tasks/${task.id}`);
+    error = "";
+    try {
+      await api(`/api/v1/tasks/${subId}`, { method: "DELETE" });
+      task = await api<Task>(`/api/v1/tasks/${task.id}`);
+    } catch (err) {
+      error = err instanceof Error ? err.message : String(err);
+    }
   }
 
   /** Single-session change: to-spec/to-tickets add nothing, so go straight to Finish; the pipeline runs one implement subtask. */
@@ -312,10 +322,13 @@
 
   async function clearAllAndRepeatGrill() {
     if (!task || busy) return;
+    error = "";
     busy = true;
     try {
       task = await api<Task>(`/api/v1/tasks/${task.id}/subtasks`, { method: "DELETE" });
       step = 3;
+    } catch (err) {
+      error = err instanceof Error ? err.message : String(err);
     } finally {
       busy = false;
     }

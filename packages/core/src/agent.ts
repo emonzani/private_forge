@@ -1,5 +1,5 @@
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
-import { basename, isAbsolute, relative, resolve } from "node:path";
+import { basename, isAbsolute, join, relative, resolve } from "node:path";
 import type { Db } from "@pforge/db";
 import { LLM_PRIORITY, type ChatMessage, type LlmService, type ToolDef } from "@pforge/llm";
 import { logger, newId, type SandboxConfig } from "@pforge/shared";
@@ -7,6 +7,7 @@ import type { EventBus } from "./events.ts";
 import { commitAll, runGit } from "./git.ts";
 import type { AdrStatus, KnowledgeService } from "./knowledge.ts";
 import { runInSandbox } from "./sandbox.ts";
+import { resolveInWorkspace } from "./workspace-path.ts";
 
 const log = logger("agent");
 
@@ -41,15 +42,18 @@ export interface AgentRunResult {
   transcriptPath: string;
 }
 
-function safePath(root: string, rel: string): string {
-  const clean = rel.replace(/^[/\\]+/, "");
-  const full = resolve(root, clean);
-  const r = relative(root, full);
-  if (isAbsolute(r) || r.startsWith("..") || r.split(/[/\\]/).includes(".git")) {
-    throw new Error(`Path "${rel}" escapes workspace or touches .git`);
+/** Parses the arguments of a tool call; null when the model sent something that is not a JSON object (e.g. cut by max_tokens). */
+export function parseToolArgs(raw: string): Record<string, unknown> | null {
+  if (!raw.trim()) return {};
+  try {
+    const args: unknown = JSON.parse(raw);
+    return args && typeof args === "object" && !Array.isArray(args) ? (args as Record<string, unknown>) : null;
+  } catch {
+    return null;
   }
-  return full;
 }
+
+export const INVALID_TOOL_ARGS = "ERROR: the tool arguments are not valid JSON (possibly truncated). Nothing was executed; send the call again.";
 
 function buildTools(allowWrite: boolean, hasKnowledge = false): ToolDef[] {
   const base: ToolDef[] = [
@@ -298,15 +302,17 @@ function isTempDebugFile(relPath: string): boolean {
   return /^(?:tmp[-_.]|debug[-_.]|probe[-_.])/i.test(base) || /\.(?:tmp|bak)(?:\.[^.]+)?$/i.test(base);
 }
 
+/** New (untracked or just added) temp/debug files. Files the repo already tracks, such as a real `debug.ts`, are never listed. */
 async function listTempDebugFiles(workDir: string): Promise<string[]> {
-  const { stdout: porcelain } = await runGit(workDir, ["status", "--porcelain", "--untracked-files=all"]);
+  const { stdout } = await runGit(workDir, ["status", "--porcelain", "-z", "--untracked-files=all"]);
   const tempFiles: string[] = [];
-  for (const line of porcelain.split(/\r?\n/)) {
-    if (!line.trim()) continue;
-    const statusCode = line.slice(0, 2);
-    if (statusCode.includes("D")) continue;
-    const pathPart = line.slice(3).trim();
-    const relPath = (pathPart.includes(" -> ") ? pathPart.split(" -> ").pop()! : pathPart).replace(/^"|"$/g, "");
+  const entries = stdout.split("\0");
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i]!;
+    const statusCode = entry.slice(0, 2);
+    if (/^[RC]/.test(statusCode)) i++; // with -z the old path of a rename is a separate entry
+    if (statusCode !== "??" && !/^A[ M]$/.test(statusCode)) continue;
+    const relPath = entry.slice(3);
     if (isTempDebugFile(relPath)) tempFiles.push(relPath);
   }
   return tempFiles;
@@ -317,13 +323,13 @@ async function safeAutoCommit(workDir: string, message: string): Promise<void> {
   const tempFiles = await listTempDebugFiles(workDir).catch(() => []);
   for (const rel of tempFiles) {
     try {
-      const full = safePath(workDir, rel);
+      const full = resolveInWorkspace(workDir, rel);
       if (existsSync(full)) unlinkSync(full);
     } catch {
       /* ignore */
     }
   }
-  await commitAll(workDir, message).catch(() => {});
+  await commitAll(workDir, message).catch((err) => log.warn("auto-commit failed", { workDir, err: String(err) }));
 }
 
 const REPLAY_SAFE_TOOLS = new Set(["list_files", "read_file", "grep", "git_status", "git_diff", "docs_read"]);
@@ -397,6 +403,7 @@ export async function runAgent(input: AgentRunInput): Promise<AgentRunResult> {
   const maxSteps = input.maxSteps ?? 20;
   let lastCallSig = "";
   let repeatCount = 0;
+  let askedForVerdict = false;
 
   const checkpoint = async (stepIndex: number, kind: string, payload: Record<string, unknown>, toolName?: string) => {
     await input.db.query(
@@ -433,7 +440,7 @@ export async function runAgent(input: AgentRunInput): Promise<AgentRunResult> {
 
       messages.push({
         role: "assistant",
-        content: res.content || null,
+        content: res.content || (res.toolCalls.length ? null : ""),
         reasoning_content: res.reasoning || undefined,
         tool_calls: res.toolCalls.length ? res.toolCalls : undefined,
       });
@@ -444,7 +451,16 @@ export async function runAgent(input: AgentRunInput): Promise<AgentRunResult> {
       });
 
       if (!res.toolCalls.length) {
-        const verdict = parseFallbackVerdict(res.content);
+        // Reviews gate the merge: prose without a verdict (or an empty reply) must not count as a pass.
+        const undecided = !input.allowWrite && !hasExplicitVerdict(res.content);
+        if (undecided && !askedForVerdict && step < maxSteps) {
+          askedForVerdict = true;
+          messages.push({ role: "user", content: "You did not call `finish`. Continue the review if needed, then call `finish` with ok=true or ok=false." });
+          continue;
+        }
+        const verdict = undecided
+          ? { ok: false, summary: "The reviewer ended without an explicit verdict", details: res.content }
+          : parseFallbackVerdict(res.content);
         if (input.allowWrite) await safeAutoCommit(input.workDir, `chore(${input.stage}): save progress`);
         await markRun(input.db, runId, "completed");
         input.events.emit({ type: "run.finished", projectId: input.projectId, taskId: input.taskId, runId, data: verdict });
@@ -463,15 +479,16 @@ export async function runAgent(input: AgentRunInput): Promise<AgentRunResult> {
           throw new Error(`Agent stuck repeating identical tool call: ${name}`);
         }
 
-        let args: Record<string, unknown> = {};
-        try {
-          args = tc.function.arguments ? (JSON.parse(tc.function.arguments) as Record<string, unknown>) : {};
-        } catch {
-          args = {};
+        const args = parseToolArgs(tc.function.arguments);
+        if (!args) {
+          messages.push({ role: "tool", tool_call_id: tc.id, name, content: INVALID_TOOL_ARGS });
+          await checkpoint(step, "tool", { args: {}, outputPreview: INVALID_TOOL_ARGS }, name);
+          continue;
         }
 
         if (name === "finish") {
-          const ok = Boolean(args.ok);
+          // Local models may send booleans as strings: Boolean("false") would be a pass.
+          const ok = args.ok === true || String(args.ok).toLowerCase() === "true";
           const summary = String(args.summary ?? (ok ? "Completed" : "Needs fixes"));
           const details = String(args.details ?? "");
           const newSubtasks = Array.isArray(args.newSubtasks)
@@ -509,7 +526,9 @@ export async function runAgent(input: AgentRunInput): Promise<AgentRunResult> {
 
     if (input.allowWrite) await safeAutoCommit(input.workDir, `chore(${input.stage}): max steps reached`);
     await markRun(input.db, runId, "completed");
-    return { runId, ok: false, summary: `Max steps (${maxSteps}) reached`, details: "", transcriptPath };
+    const verdict = { ok: false, summary: `Max steps (${maxSteps}) reached`, details: "" };
+    input.events.emit({ type: "run.finished", projectId: input.projectId, taskId: input.taskId, runId, data: verdict });
+    return { runId, ...verdict, transcriptPath };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     const aborted = input.signal?.aborted || msg.toLowerCase().includes("abort");
@@ -532,9 +551,15 @@ async function markRun(db: Db, runId: string, status: string, error?: string): P
   );
 }
 
+const KO_VERDICT = /\b(verdict:\s*ko|status:\s*fail|needs?\s+fixes|changes?\s+requested|blocking\s+issue)\b/i;
+const OK_VERDICT = /\bverdict\W*(ok|pass|passed|approved)\b/i;
+
+function hasExplicitVerdict(text: string): boolean {
+  return KO_VERDICT.test(text) || OK_VERDICT.test(text);
+}
+
 function parseFallbackVerdict(text: string): { ok: boolean; summary: string; details: string } {
-  const lower = text.toLowerCase();
-  const ko = /\b(verdict:\s*ko|status:\s*fail|needs?\s+fixes|changes?\s+requested|blocking\s+issue)\b/.test(lower);
+  const ko = KO_VERDICT.test(text);
   const firstLine = text.split(/\r?\n/).find((l) => l.trim())?.slice(0, 160) || "Completed";
   return { ok: !ko, summary: firstLine, details: text };
 }
@@ -557,7 +582,7 @@ async function executeTool(
   const { workDir, allowWrite, readDocs } = ctx;
   switch (name) {
     case "list_files": {
-      const target = safePath(workDir, String(args.path ?? "."));
+      const target = resolveInWorkspace(workDir, String(args.path ?? "."), ctx.trustedRepoRoot);
       if (!existsSync(target)) return "(directory does not exist)";
       const entries = readdirSync(target, { withFileTypes: true })
         .filter((e) => e.name !== ".git" && e.name !== "node_modules")
@@ -565,7 +590,7 @@ async function executeTool(
       return entries.join("\n") || "(empty)";
     }
     case "read_file": {
-      const full = safePath(workDir, String(args.path ?? ""));
+      const full = resolveInWorkspace(workDir, String(args.path ?? ""), ctx.trustedRepoRoot);
       if (!existsSync(full)) return "ERROR: file not found";
       const lines = readFileSync(full, "utf8").split(/\r?\n/);
       const start = Math.max(1, Number(args.startLine ?? 1));
@@ -578,12 +603,12 @@ async function executeTool(
     case "grep": {
       const pattern = String(args.pattern ?? "");
       if (!pattern) return "ERROR: pattern required";
-      const root = safePath(workDir, String(args.path ?? "."));
+      const root = resolveInWorkspace(workDir, String(args.path ?? "."), ctx.trustedRepoRoot);
       const hits: string[] = [];
       const walk = (dir: string, depth = 0) => {
         if (depth > 5 || hits.length >= 60) return;
         for (const e of readdirSync(dir, { withFileTypes: true })) {
-          if (e.name === ".git" || e.name === "node_modules" || e.name === "dist") continue;
+          if (e.name === ".git" || e.name === "node_modules" || e.name === "dist" || e.isSymbolicLink()) continue;
           const full = resolve(dir, e.name);
           if (e.isDirectory()) walk(full, depth + 1);
           else {
@@ -607,14 +632,14 @@ async function executeTool(
     }
     case "write_file": {
       if (!allowWrite) return "ERROR: write tools disabled in this stage";
-      const full = safePath(workDir, String(args.path ?? ""));
+      const full = resolveInWorkspace(workDir, String(args.path ?? ""));
       mkdirSync(resolve(full, ".."), { recursive: true });
       writeFileSync(full, String(args.content ?? ""), "utf8");
       return `Wrote ${args.path}`;
     }
     case "edit_file": {
       if (!allowWrite) return "ERROR: write tools disabled in this stage";
-      const full = safePath(workDir, String(args.path ?? ""));
+      const full = resolveInWorkspace(workDir, String(args.path ?? ""));
       if (!existsSync(full)) return "ERROR: file not found";
       const cur = readFileSync(full, "utf8");
       const target = String(args.target ?? "");
@@ -630,7 +655,7 @@ async function executeTool(
     }
     case "delete_file": {
       if (!allowWrite) return "ERROR: write tools disabled in this stage";
-      const full = safePath(workDir, String(args.path ?? ""));
+      const full = resolveInWorkspace(workDir, String(args.path ?? ""));
       if (existsSync(full)) unlinkSync(full);
       return `Deleted ${args.path}`;
     }
@@ -713,6 +738,8 @@ async function executeTool(
         // Read-only stages never get network; write stages follow SANDBOX_ALLOW_NETWORK.
         allowNetwork: allowWrite ? undefined : false,
         trustedRepoRoot: ctx.trustedRepoRoot,
+        // bwrap only sees mounted paths: without this the worktree's linked node_modules is a dangling link.
+        extraRoPaths: process.platform === "linux" && ctx.trustedRepoRoot ? [join(ctx.trustedRepoRoot, "node_modules")] : undefined,
         cacheDir: resolve(ctx.dataDir, "sandbox-bin"),
         signal: ctx.signal,
       });

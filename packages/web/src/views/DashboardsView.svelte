@@ -151,10 +151,13 @@
   }
 
   async function load() {
+    const range = rangeMin;
     try {
-      data = await api<Overview>(
-        `/api/v1/dashboards/overview?minutes=${rangeMin}`,
+      const overview = await api<Overview>(
+        `/api/v1/dashboards/overview?minutes=${range}`,
       );
+      if (range !== rangeMin) return; // the range changed meanwhile: a newer load is on its way
+      data = overview;
       error = "";
     } catch (e) {
       error = e instanceof Error ? e.message : String(e);
@@ -170,11 +173,15 @@
   });
 
   async function probe(id: string) {
-    await api(`/api/v1/llm/endpoints/${id}/probe`, {
-      method: "POST",
-      body: {},
-    });
-    await load();
+    try {
+      await api(`/api/v1/llm/endpoints/${id}/probe`, {
+        method: "POST",
+        body: {},
+      });
+      await load();
+    } catch (err) {
+      error = err instanceof Error ? err.message : String(err);
+    }
   }
 
   let avgTps = $derived.by(() => {

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { untrack } from "svelte";
   import Icon from "../components/Icon.svelte";
   import { api } from "../lib/api.ts";
   import { i18n } from "../lib/i18n.svelte.ts";
@@ -58,7 +58,7 @@
   let lUrl = $state("http://localhost:8000");
   let lApiKey = $state("");
   let lModelId = $state("");
-  let lConcurrency = $state("");
+  let lConcurrency = $state<number | null>(null);
   let lReasoningEffort = $state<"low" | "medium" | "xhigh">("medium");
   let lMaxTokens = $state(8192);
   let lIsDefault = $state(false);
@@ -79,8 +79,8 @@
       const [u, eps] = await Promise.all([api<User[]>("/api/v1/users"), api<LlmEndpoint[]>("/api/v1/llm/endpoints")]);
       users = u;
       endpoints = eps;
-      if (!aclProjectId && projects.length > 0) aclProjectId = projects[0]!.id;
-      if (aclProjectId && projects.some((p) => p.id === aclProjectId)) {
+      if (!projects.some((p) => p.id === aclProjectId)) aclProjectId = projects[0]?.id ?? "";
+      if (aclProjectId) {
         members = await api(`/api/v1/projects/${aclProjectId}/members`);
       } else {
         members = [];
@@ -90,7 +90,11 @@
     }
   }
 
-  onMount(load);
+  // Also runs when a project is created or deleted, so the ACL section follows the list.
+  $effect(() => {
+    projects;
+    untrack(() => void load());
+  });
   $effect(() => {
     tab = initialTab;
   });
@@ -229,7 +233,7 @@
     lUrl = "http://localhost:8000";
     lApiKey = "";
     lModelId = "";
-    lConcurrency = "";
+    lConcurrency = null;
     lReasoningEffort = "medium";
     lMaxTokens = 8192;
     lIsDefault = endpoints.length === 0;
@@ -245,7 +249,7 @@
     lUrl = ep.baseUrl;
     lApiKey = "";
     lModelId = ep.modelId ?? "";
-    lConcurrency = ep.maxConcurrency ? String(ep.maxConcurrency) : "";
+    lConcurrency = ep.maxConcurrency || null;
     lReasoningEffort = ep.reasoningEffort ?? "medium";
     lMaxTokens = ep.maxTokens ?? 8192;
     lIsDefault = ep.isDefault;
@@ -264,7 +268,7 @@
         kind: lKind,
         baseUrl: lUrl,
         modelId: lModelId.trim() || null,
-        maxConcurrency: lConcurrency.trim() ? Number(lConcurrency) : null,
+        maxConcurrency: lConcurrency || null,
         reasoningEffort: lReasoningEffort,
         maxTokens: Number(lMaxTokens) || 8192,
         isDefault: lIsDefault,

@@ -117,6 +117,9 @@ const LINUX_SYSTEM_RO_MOUNTS = [
   "/etc/localtime",
 ];
 
+/** How long a killed command may take to close its output before the run returns anyway. */
+const KILL_GRACE_MS = 3000;
+
 interface ProbeCache {
   key: string;
   available: ResolvedSandboxBackend[];
@@ -674,6 +677,17 @@ export function runInSandbox(spec: SandboxRunSpec): Promise<SandboxRunResult> {
   const maxStdout = spec.maxStdout ?? 24_000;
   const maxStderr = spec.maxStderr ?? 12_000;
 
+  if (spec.signal?.aborted) {
+    return Promise.resolve({
+      code: 130,
+      stdout: "",
+      stderr: "[sandbox] execution aborted",
+      backend: status.activeBackend,
+      sandboxed: status.enforced,
+      timedOut: false,
+    });
+  }
+
   if (!status.enforced && cfg.mode === "strict") {
     return Promise.resolve({
       code: 126,
@@ -760,17 +774,24 @@ export function runInSandbox(spec: SandboxRunSpec): Promise<SandboxRunResult> {
     let stdout = "";
     let stderr = "";
 
+    // bwrap and the Windows helper kill the whole process tree themselves; the other backends need it done here.
+    const killsOwnTree = backend === "bwrap" || backend === "win-restricted" || backend === "win-appcontainer";
+    const ownGroup = !killsOwnTree && process.platform !== "win32";
     const child = spawn(spawnCmd, spawnArgs, {
       cwd: absCwd,
       env,
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
+      detached: ownGroup,
     });
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
 
     const finish = (code: number) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      clearTimeout(killGrace);
       spec.signal?.removeEventListener("abort", onAbort);
       try {
         rmSync(sandboxTmp, { recursive: true, force: true });
@@ -789,9 +810,12 @@ export function runInSandbox(spec: SandboxRunSpec): Promise<SandboxRunResult> {
 
     const killChild = () => {
       try {
-        child.kill();
+        if (ownGroup && child.pid) process.kill(-child.pid, "SIGKILL");
+        else if (!killsOwnTree && child.pid) {
+          spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true }).on("error", () => child.kill());
+        } else child.kill();
       } catch {
-        /* ignore */
+        /* already gone */
       }
     };
 
@@ -801,23 +825,22 @@ export function runInSandbox(spec: SandboxRunSpec): Promise<SandboxRunResult> {
       finish(130);
     };
 
-    if (spec.signal?.aborted) {
-      onAbort();
-      return;
-    }
     spec.signal?.addEventListener("abort", onAbort, { once: true });
 
+    let killGrace: ReturnType<typeof setTimeout> | undefined;
     const timer = setTimeout(() => {
       timedOut = true;
       stderr += `\n[sandbox] timed out after ${spec.timeoutMs}ms`;
       killChild();
+      // "close" waits for every process holding the pipes: a survivor must not hang the agent run.
+      killGrace = setTimeout(() => finish(124), KILL_GRACE_MS);
     }, spec.timeoutMs);
 
-    child.stdout.on("data", (d: Buffer) => {
-      if (stdout.length < maxStdout + 4096) stdout += d.toString();
+    child.stdout.on("data", (d: string) => {
+      if (stdout.length < maxStdout + 4096) stdout += d;
     });
-    child.stderr.on("data", (d: Buffer) => {
-      if (stderr.length < maxStderr + 4096) stderr += d.toString();
+    child.stderr.on("data", (d: string) => {
+      if (stderr.length < maxStderr + 4096) stderr += d;
     });
     child.on("error", (err) => {
       stderr += (stderr ? "\n" : "") + err.message;

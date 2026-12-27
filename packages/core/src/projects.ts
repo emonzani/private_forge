@@ -111,6 +111,24 @@ function validateDocSourceXor(docsFolder?: string | null, hiveConfig?: { url: st
   return hasFolder ? "folder" : "hive";
 }
 
+const MERGE_POLICY_VALUES = {
+  target: ["local", "remote-direct", "remote-pr", "remote-mr"],
+  strategy: ["merge", "squash"],
+  approval: ["human", "llm"],
+} as const;
+
+/** Unknown values must fail here: downstream any approval that is not "human" would merge without a person. */
+function buildMergePolicy(...parts: Array<Partial<MergePolicy> | undefined>): MergePolicy {
+  const policy: MergePolicy = Object.assign({ ...DEFAULT_MERGE_POLICY }, ...parts);
+  for (const [key, allowed] of Object.entries(MERGE_POLICY_VALUES)) {
+    const value = policy[key as keyof typeof MERGE_POLICY_VALUES];
+    if (!(allowed as readonly string[]).includes(value)) {
+      throw badRequest(`Invalid merge policy ${key} "${String(value)}" (expected ${allowed.join("|")})`);
+    }
+  }
+  return policy;
+}
+
 function derivePrefix(name: string): string {
   const clean = name.toUpperCase().replace(/[^A-Z0-9]/g, "");
   return (clean.slice(0, 4) || "PRJ") + Math.floor(10 + Math.random() * 89);
@@ -156,11 +174,12 @@ export class ProjectService {
     const existing = await this.db.one(`select id from projects where code_prefix = $1`, [codePrefix]);
     if (existing) throw conflict(`Project code prefix "${codePrefix}" is already in use`);
 
+    const mergePolicy = buildMergePolicy(input.mergePolicy);
+
     // Initialize git repository if not already initialized
     await ensureGitRepo(input.workingDir, mainBranch, input.remoteUrl);
 
     const id = newId("prj");
-    const mergePolicy: MergePolicy = { ...DEFAULT_MERGE_POLICY, ...(input.mergePolicy ?? {}) };
     const hiveJson = docSourceType === "hive" ? { url: input.hiveConfig!.url.trim(), slug: input.hiveConfig!.slug.trim() } : null;
     const hiveKeyEnc = docSourceType === "hive" && input.hiveConfig?.apiKey ? this.secrets.seal(input.hiveConfig.apiKey) : null;
 
@@ -208,17 +227,12 @@ export class ProjectService {
     const nextMain = assertSafeGitRef(patch.mainBranch?.trim() || cur.main_branch, "main branch");
     const nextFeaturePrefix = assertSafeGitRef(patch.featurePrefix?.trim() || cur.feature_prefix, "feature prefix");
     const nextWorkingDir = patch.workingDir?.trim() || cur.working_dir;
+    const nextMerge = buildMergePolicy(json<Partial<MergePolicy>>(cur.merge_policy, {}), patch.mergePolicy);
     const nextRemote = patch.remoteUrl !== undefined ? patch.remoteUrl?.trim() || null : cur.remote_url;
 
     if (patch.workingDir || patch.remoteUrl !== undefined) {
       await ensureGitRepo(nextWorkingDir, nextMain, nextRemote);
     }
-
-    const nextMerge: MergePolicy = {
-      ...DEFAULT_MERGE_POLICY,
-      ...json<Partial<MergePolicy>>(cur.merge_policy, {}),
-      ...(patch.mergePolicy ?? {}),
-    };
 
     const hiveJson = docSourceType === "hive" && nextHive ? { url: nextHive.url.trim(), slug: nextHive.slug.trim() } : null;
     let hiveKeyEnc = docSourceType === "hive" ? cur.hive_key_enc : null;

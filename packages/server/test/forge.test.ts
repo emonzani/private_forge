@@ -424,4 +424,72 @@ Stub ${name}.
     await ctx.tasks.update(parent.id, { paused: false }, "alice");
     expect(await count(parent.id)).toBe(0);
   });
+
+  it("lists, reads and cancels runs without losing data", async () => {
+    const headers = { cookie: memberCookie, "x-csrf-token": memberCsrf };
+    const task = (
+      await ctx.app.inject({ method: "POST", url: `/api/v1/projects/${projectId}/tasks`, headers, payload: { title: "Run owner" } })
+    ).json();
+    const other = await ctx.projects.create(
+      { name: "Busy", codePrefix: "BUSY", workingDir: join(tmpDir, "repo-2"), docsFolder: tmpDir },
+      (await ctx.auth.listUsers()).find((u) => u.role === "admin")!,
+    );
+    const otherTask = await ctx.tasks.create({ projectId: other.id, title: "Busy task" });
+    const transcript = join(tmpDir, "crashed.jsonl");
+    writeFileSync(transcript, '{"kind":"init"}\n{"kind":"assis');
+    await ctx.db.query(
+      `insert into runs (id, project_id, task_id, stage, status, transcript_path, started_at)
+       values ('run_old', $1, $2, 'implement:X', 'completed', $3, now() - interval '1 day')`,
+      [projectId, task.id, transcript],
+    );
+    await ctx.db.query(
+      `insert into runs (id, project_id, task_id, stage, status)
+       select 'run_busy_' || n, $1, $2, 'implement:Y', 'completed' from generate_series(1, 120) n`,
+      [other.id, otherTask.id],
+    );
+
+    // 120 newer runs of a project Alice cannot see must not push hers out of the list
+    const list = await ctx.app.inject({ method: "GET", url: "/api/v1/runs", headers });
+    const ids = list.json().map((r: { id: string }) => r.id);
+    expect(ids).toContain("run_old");
+    expect(ids.some((id: string) => id.startsWith("run_busy_"))).toBe(false);
+    const hidden = await ctx.app.inject({ method: "GET", url: `/api/v1/runs?projectId=${other.id}`, headers });
+    expect(hidden.json()).toEqual([]);
+
+    // A line cut by a crash does not hide the rest of the transcript
+    const detail = await ctx.app.inject({ method: "GET", url: "/api/v1/runs/run_old", headers });
+    expect(detail.json().transcript).toEqual([{ kind: "init" }]);
+
+    // Cancelling a finished run must not cancel its task
+    const cancel = await ctx.app.inject({ method: "POST", url: "/api/v1/runs/run_old/cancel", headers, payload: {} });
+    expect(cancel.statusCode).toBe(409);
+    expect((await ctx.tasks.get(task.id)).status).toBe("new");
+  });
+
+  it("returns dashboard series up to the newest sample, filtered by project", async () => {
+    await ctx.db.query(
+      `insert into metric_samples (id, ts, category, data)
+       select 'met_' || n, now() - n * interval '1 minute', 'host', jsonb_build_object('cpuPct', n) from generate_series(1, 1000) n`,
+    );
+    const get = async (cookie: string) =>
+      (await ctx.app.inject({ method: "GET", url: "/api/v1/dashboards/overview?minutes=1440", headers: { cookie } })).json();
+    const all = await get(adminCookie);
+    const cpu = all.series.host.map((s: { cpuPct: number }) => s.cpuPct);
+    expect(cpu.at(-1)).toBe(1);
+    expect(cpu[0]).toBeGreaterThan(990);
+    expect(cpu.length).toBeLessThanOrEqual(360);
+
+    const mine = await get(memberCookie);
+    expect(all.projectStats.map((p: { codePrefix: string }) => p.codePrefix).sort()).toEqual(["BUSY", "DEMO"]);
+    expect(mine.projectStats.map((p: { codePrefix: string }) => p.codePrefix)).toEqual(["DEMO"]);
+    expect(all.runCounts.completed).toBeGreaterThan(mine.runCounts.completed);
+  });
+
+  it("refuses API key scopes it would not enforce", async () => {
+    const headers = { cookie: adminCookie, "x-csrf-token": adminCsrf };
+    const scoped = await ctx.app.inject({ method: "POST", url: "/api/v1/auth/api-keys", headers, payload: { name: "ro", scopes: ["read"] } });
+    expect(scoped.statusCode).toBe(400);
+    const full = await ctx.app.inject({ method: "POST", url: "/api/v1/auth/api-keys", headers, payload: { name: "full" } });
+    expect(full.statusCode).toBe(200);
+  });
 });

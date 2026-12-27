@@ -43,13 +43,15 @@
   let changeFeedback = $state("");
 
   async function load() {
+    const id = taskId;
     error = "";
     try {
       const [t, c, r] = await Promise.all([
-        api<Task>(`/api/v1/tasks/${taskId}`),
-        api<TaskChatMessage[]>(`/api/v1/tasks/${taskId}/chats`),
-        api<typeof runs>(`/api/v1/tasks/${taskId}/runs`),
+        api<Task>(`/api/v1/tasks/${id}`),
+        api<TaskChatMessage[]>(`/api/v1/tasks/${id}/chats`),
+        api<typeof runs>(`/api/v1/tasks/${id}/runs`),
       ]);
+      if (id !== taskId) return;
       task = t;
       chats = c;
       runs = r;
@@ -63,7 +65,13 @@
 
   $effect(() => {
     taskId;
-    untrack(() => void load());
+    untrack(() => {
+      // Subtasks have no "subtasks" tab: keeping the parent's one would show an empty panel.
+      tab = "overview";
+      editing = false;
+      changeFeedback = "";
+      void load();
+    });
   });
 
   async function saveEdit() {
@@ -89,6 +97,7 @@
     error = "";
     try {
       await api(path, { method: "POST", body });
+      changeFeedback = "";
       await load();
       onChanged();
     } catch (e) {

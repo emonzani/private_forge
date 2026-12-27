@@ -54,6 +54,29 @@ function sanitizedGitEnv(): NodeJS.ProcessEnv {
   };
 }
 
+/** gh/glab need their own config directory, token and proxy variables, or they behave as if the user never logged in. */
+function remoteCliEnv(): NodeJS.ProcessEnv {
+  const env = sanitizedGitEnv();
+  for (const key of [
+    "APPDATA",
+    "LOCALAPPDATA",
+    "XDG_CONFIG_HOME",
+    "GH_CONFIG_DIR",
+    "GH_HOST",
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "GLAB_CONFIG_DIR",
+    "GITLAB_HOST",
+    "GITLAB_TOKEN",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+  ]) {
+    if (process.env[key]) env[key] = process.env[key];
+  }
+  return env;
+}
+
 /** Runs git with hardened flags (hooks disabled, fsmonitor off, no interactive prompts). */
 export async function runGit(cwd: string, args: string[], timeoutMs = 60_000): Promise<{ stdout: string; stderr: string }> {
   const hardened = [
@@ -223,6 +246,8 @@ export async function createWorktree(opts: {
     branchExists = false;
   }
 
+  // Forget worktrees whose directory is gone, otherwise git refuses to add the same path again.
+  await runGit(repo, ["worktree", "prune"]);
   if (branchExists) {
     await runGit(repo, ["worktree", "add", wtDir, featureBranch]);
   } else {
@@ -341,15 +366,11 @@ export async function executeMerge(opts: {
       try {
         if (policy.strategy === "squash") {
           await runGit(repo, ["merge", "--squash", featureBranch]);
-          await runGit(repo, [
-            "-c",
-            "user.name=Private Forge",
-            "-c",
-            "user.email=forge@local",
-            "commit",
-            "-m",
-            opts.title,
-          ]);
+          // Nothing staged means an earlier attempt already squashed the branch (e.g. its push failed): go on to the push.
+          const { stdout: staged } = await runGit(repo, ["diff", "--cached", "--name-only"]);
+          if (staged) {
+            await runGit(repo, ["-c", "user.name=Private Forge", "-c", "user.email=forge@local", "commit", "-m", opts.title]);
+          }
         } else {
           await runGit(repo, [
             "-c",
@@ -402,7 +423,7 @@ export async function executeMerge(opts: {
         : ["mr", "create", "--target-branch", baseBranch, "--source-branch", featureBranch, "--title", opts.title, "--description", opts.body, "--yes"];
 
     try {
-      const { stdout } = await execFileAsync(cli, args, { cwd: repo, env: sanitizedGitEnv(), timeout: 30_000 });
+      const { stdout } = await execFileAsync(cli, args, { cwd: repo, env: remoteCliEnv(), timeout: 30_000 });
       const urlMatch = stdout.match(/https?:\/\/\S+/);
       return {
         ok: true,

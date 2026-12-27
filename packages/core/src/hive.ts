@@ -1,5 +1,5 @@
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { isAbsolute, relative, resolve } from "node:path";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { relative, resolve } from "node:path";
 
 /**
  * Helpers for reading local documentation folders and Company Brain HiveVault project cells.
@@ -47,31 +47,11 @@ export function readDocsFolder(docsDir: string, maxChars = 24_000): string {
   return parts.join("\n\n");
 }
 
-export function writeDocsFile(docsDir: string, relPath: string, content: string): void {
-  const root = resolve(docsDir);
-  const clean = relPath.replace(/^\/+/, "").replace(/\\/g, "/");
-  if (clean.includes("..")) throw new Error("Invalid docs path");
-  const full = resolve(root, clean);
-  const r = relative(root, full);
-  if (isAbsolute(r) || r.startsWith("..")) throw new Error("Path escapes docs folder");
-  mkdirSync(resolve(full, ".."), { recursive: true });
-  writeFileSync(full, content, "utf8");
-}
-
 export interface HiveConfig {
   url: string;
   slug: string;
   apiKey?: string | null;
 }
-
-export const HIVE_SECTIONS = [
-  "specifiche",
-  "analisi-funzionale",
-  "analisi-tecnica",
-  "analisi-architetturale",
-  "indice-codice",
-  "documenti",
-] as const;
 
 /** Client for Company Brain HiveVault project cells (/api/projects/:slug). */
 export class HiveClient {
@@ -109,26 +89,6 @@ export class HiveClient {
     );
     if (!res.ok) throw new Error(`HiveVault read ${section}: HTTP ${res.status}`);
     return (await res.json()) as { markdown: string; version?: number };
-  }
-
-  async writeSection(section: string, markdown: string, summary: string, commit?: string): Promise<void> {
-    let baseVersion: number | undefined;
-    try {
-      const cur = await this.readSection(section);
-      baseVersion = cur.version;
-    } catch {
-      /* section may not exist yet */
-    }
-    const res = await fetch(
-      `${this.base()}/api/projects/${encodeURIComponent(this.cfg.slug)}/docs/${encodeURIComponent(section)}`,
-      {
-        method: "PUT",
-        headers: this.headers(),
-        body: JSON.stringify({ markdown, summary, baseVersion, commit }),
-        signal: AbortSignal.timeout(20_000),
-      },
-    );
-    if (!res.ok) throw new Error(`HiveVault write ${section}: HTTP ${res.status}`);
   }
 
   async readContext(maxChars = 20_000): Promise<string> {

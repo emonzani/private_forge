@@ -262,7 +262,12 @@ export async function createServer(config: AppConfig, opts: { startBackground?: 
 
   app.post("/api/v1/auth/api-keys", async (req) => {
     const body = (req.body as { name?: string; scopes?: string[] }) ?? {};
-    return auth.createApiKey(req.authUser!.id, body.name ?? "API Key", body.scopes ?? ["*"]);
+    const scopes = body.scopes ?? ["*"];
+    // Scopes are stored but no route checks them: a "restricted" key would silently have full access.
+    if (!Array.isArray(scopes) || scopes.length !== 1 || scopes[0] !== "*") {
+      throw badRequest('Only the "*" scope is supported: API keys have the full access of their user');
+    }
+    return auth.createApiKey(req.authUser!.id, body.name ?? "API Key", scopes);
   });
 
   // --- Users (admin) ---
@@ -653,7 +658,7 @@ export async function createServer(config: AppConfig, opts: { startBackground?: 
     await auth.requireProjectRole(req.authUser!, task.projectId, "contributor");
     const { feedback } = req.body as { feedback: string };
     if (!feedback?.trim()) throw badRequest("feedback is required");
-    return pipeline.requestChangesFromCompleted(id, feedback.trim(), req.authUser!.username);
+    return pipeline.requestChangesFromCompleted(id, feedback.trim(), req.authUser!);
   });
 
   // --- Dashboards, Sandbox, Runs (Trajectory) & Skills ---
@@ -663,36 +668,33 @@ export async function createServer(config: AppConfig, opts: { startBackground?: 
 
   app.get("/api/v1/runs", async (req) => {
     const allowed = await auth.accessibleProjectIds(req.authUser!);
-    const projectFilter = (req.query as { projectId?: string }).projectId;
+    const projectFilter = (req.query as { projectId?: string }).projectId ?? null;
     const rows = await db.query<Record<string, unknown>>(
       `select r.*, t.code as task_code, t.title as task_title, t.feature_branch, p.name as project_name
        from runs r
        join tasks t on t.id = r.task_id
        join projects p on p.id = r.project_id
+       where ($1::text[] is null or r.project_id = any($1::text[]))
+         and ($2::text is null or r.project_id = $2::text)
        order by r.started_at desc limit 100`,
+      [allowed === "all" ? null : [...allowed], projectFilter],
     );
-    return rows
-      .filter((r) => {
-        const pid = String(r.project_id);
-        if (projectFilter && pid !== projectFilter) return false;
-        return allowed === "all" || allowed.has(pid);
-      })
-      .map((r) => ({
-        id: String(r.id),
-        projectId: String(r.project_id),
-        projectName: String(r.project_name),
-        taskId: String(r.task_id),
-        taskCode: String(r.task_code),
-        taskTitle: String(r.task_title),
-        subtaskId: (r.subtask_id as string | null) ?? null,
-        branch: (r.feature_branch as string | null) ?? null,
-        stage: String(r.stage),
-        status: String(r.status),
-        stepIndex: Number(r.step_index ?? 0),
-        error: (r.error as string | null) ?? null,
-        startedAt: iso(r.started_at),
-        finishedAt: isoOrNull(r.finished_at),
-      }));
+    return rows.map((r) => ({
+      id: String(r.id),
+      projectId: String(r.project_id),
+      projectName: String(r.project_name),
+      taskId: String(r.task_id),
+      taskCode: String(r.task_code),
+      taskTitle: String(r.task_title),
+      subtaskId: (r.subtask_id as string | null) ?? null,
+      branch: (r.feature_branch as string | null) ?? null,
+      stage: String(r.stage),
+      status: String(r.status),
+      stepIndex: Number(r.step_index ?? 0),
+      error: (r.error as string | null) ?? null,
+      startedAt: iso(r.started_at),
+      finishedAt: isoOrNull(r.finished_at),
+    }));
   });
 
   app.get("/api/v1/runs/:id", async (req) => {
@@ -713,16 +715,15 @@ export async function createServer(config: AppConfig, opts: { startBackground?: 
       [id],
     );
 
-    let transcript: Array<Record<string, unknown>> = [];
+    const transcript: Array<Record<string, unknown>> = [];
     const tPath = r.transcript_path as string | null;
     if (tPath && existsSync(tPath)) {
-      try {
-        transcript = readFileSync(tPath, "utf8")
-          .split(/\r?\n/)
-          .filter(Boolean)
-          .map((line) => JSON.parse(line) as Record<string, unknown>);
-      } catch {
-        /* ignore malformed transcript lines */
+      for (const line of readFileSync(tPath, "utf8").split(/\r?\n/).filter(Boolean)) {
+        try {
+          transcript.push(JSON.parse(line) as Record<string, unknown>);
+        } catch {
+          /* skip only this line: the last one is cut when the server dies while writing */
+        }
       }
     }
 
@@ -769,9 +770,14 @@ export async function createServer(config: AppConfig, opts: { startBackground?: 
 
   app.post("/api/v1/runs/:id/cancel", async (req) => {
     const { id } = req.params as { id: string };
-    const r = await db.one<{ project_id: string; task_id: string }>(`select project_id, task_id from runs where id = $1`, [id]);
+    const r = await db.one<{ project_id: string; task_id: string; status: string }>(
+      `select project_id, task_id, status from runs where id = $1`,
+      [id],
+    );
     if (!r) throw notFound("Run not found");
     await auth.requireProjectRole(req.authUser!, r.project_id, "contributor");
+    // Cancelling cancels the whole task: an old, finished run must not stop the work in progress.
+    if (r.status !== "running") throw conflict(`Run is not running (status=${r.status})`);
     await pipeline.cancelTask(r.task_id, req.authUser!.username);
     return { ok: true };
   });

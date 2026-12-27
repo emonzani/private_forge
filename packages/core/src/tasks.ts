@@ -164,6 +164,7 @@ export class TaskService {
   }): Promise<Task> {
     if (!input.title?.trim()) throw badRequest("Task title is required");
     let type: TaskType = input.type === undefined ? "feature" : assertTaskType(input.type);
+    if (input.blockedBy !== undefined) await this.assertSiblingBlockers({ id: null, parentId: input.parentId ?? null }, input.blockedBy);
     const safeBaseBranch = input.baseBranch?.trim() ? assertSafeGitRef(input.baseBranch, "base branch") : null;
 
     let code: string;
@@ -254,47 +255,44 @@ export class TaskService {
   ): Promise<Task> {
     const cur = await this.get(id);
     const nextStatus = patch.status ?? cur.status;
-    const nextBaseBranch =
-      patch.baseBranch !== undefined
-        ? patch.baseBranch?.trim()
-          ? assertSafeGitRef(patch.baseBranch, "base branch")
-          : null
-        : cur.baseBranch;
-    const nextMergeResult = patch.mergeResult !== undefined ? patch.mergeResult : cur.mergeResult;
-    const nextType = patch.type !== undefined ? assertTaskType(patch.type) : cur.type;
     if (patch.blockedBy !== undefined) await this.assertSiblingBlockers(cur, patch.blockedBy);
+    const baseBranch = patch.baseBranch?.trim() ? assertSafeGitRef(patch.baseBranch, "base branch") : null;
 
-    await this.db.query(
-      `update tasks set
-         title = $2, status = $3, paused = $4, priority = $5, labels = $6, base_branch = $7,
-         feature_branch = $8, worktree_path = $9, extra_files = $10, todo_md = $11, spec_md = $12,
-         acceptance_criteria = $13, blocked_by = $14, wizard_step = $15, review_feedback = $16,
-         merge_status = $17, merge_result = $18, board_order = $19, attempt = $20, type = $21, updated_at = now()
-       where id = $1`,
-      [
-        id,
-        patch.title?.trim() || cur.title,
-        nextStatus,
-        patch.paused ?? cur.paused,
-        patch.priority ?? cur.priority,
-        patch.labels ?? cur.labels,
-        nextBaseBranch,
-        patch.featureBranch !== undefined ? patch.featureBranch : cur.featureBranch,
-        patch.worktreePath !== undefined ? patch.worktreePath : cur.worktreePath,
-        patch.extraFiles ?? cur.extraFiles,
-        patch.todoMd !== undefined ? patch.todoMd : cur.todoMd,
-        patch.specMd !== undefined ? patch.specMd : cur.specMd,
-        asJson(patch.acceptanceCriteria ?? cur.acceptanceCriteria),
-        patch.blockedBy ?? cur.blockedBy,
-        patch.wizardStep ?? cur.wizardStep,
-        patch.reviewFeedback !== undefined ? patch.reviewFeedback : cur.reviewFeedback,
-        patch.mergeStatus ?? cur.mergeStatus,
-        nextMergeResult === null ? null : asJson(nextMergeResult),
-        patch.boardOrder ?? cur.boardOrder,
-        patch.attempt ?? cur.attempt,
-        nextType,
-      ],
-    );
+    // Write only the patched columns: the pipeline and users update the same row concurrently, and writing back
+    // the values read above would undo whatever the other one changed in between.
+    const required: Record<string, unknown> = {
+      title: patch.title?.trim() || undefined,
+      status: patch.status,
+      paused: patch.paused,
+      type: patch.type !== undefined ? assertTaskType(patch.type) : undefined,
+      priority: patch.priority,
+      labels: patch.labels,
+      extra_files: patch.extraFiles,
+      todo_md: patch.todoMd,
+      spec_md: patch.specMd,
+      acceptance_criteria: patch.acceptanceCriteria ? asJson(patch.acceptanceCriteria) : undefined,
+      blocked_by: patch.blockedBy,
+      wizard_step: patch.wizardStep,
+      merge_status: patch.mergeStatus,
+      board_order: patch.boardOrder,
+      attempt: patch.attempt,
+    };
+    const nullable: Record<string, unknown> = {
+      base_branch: patch.baseBranch === undefined ? undefined : baseBranch,
+      feature_branch: patch.featureBranch,
+      worktree_path: patch.worktreePath,
+      review_feedback: patch.reviewFeedback,
+      merge_result: patch.mergeResult ? asJson(patch.mergeResult) : patch.mergeResult,
+    };
+    const changes = [
+      ...Object.entries(required).filter(([, v]) => v != null),
+      ...Object.entries(nullable).filter(([, v]) => v !== undefined),
+    ];
+    const assignments = changes.map(([col], i) => `${col} = $${i + 2}`);
+    await this.db.query(`update tasks set ${[...assignments, "updated_at = now()"].join(", ")} where id = $1`, [
+      id,
+      ...changes.map(([, v]) => v),
+    ]);
 
     if (nextStatus !== cur.status) {
       await this.recordEvent(id, cur.projectId, "status_changed", cur.status, nextStatus, actor, {});
@@ -308,11 +306,11 @@ export class TaskService {
   }
 
   /** A subtask can only be blocked by other subtasks of the same parent. */
-  private async assertSiblingBlockers(cur: Task, blockedBy: string[]): Promise<void> {
+  private async assertSiblingBlockers(cur: { id: string | null; parentId: string | null }, blockedBy: string[]): Promise<void> {
     if (!Array.isArray(blockedBy)) throw badRequest("blockedBy must be an array of task ids");
     if (blockedBy.length === 0) return;
     if (!cur.parentId) throw badRequest("Only subtasks can be blocked by other subtasks");
-    const rows = await this.db.query<{ id: string }>(`select id from tasks where parent_id = $1 and id <> $2`, [cur.parentId, cur.id]);
+    const rows = await this.db.query<{ id: string }>(`select id from tasks where parent_id = $1 and id is distinct from $2`, [cur.parentId, cur.id]);
     const siblings = new Set(rows.map((r) => r.id));
     const invalid = blockedBy.filter((b) => !siblings.has(b));
     if (invalid.length) throw badRequest(`blockedBy must reference sibling subtasks (invalid: ${invalid.join(", ")})`);

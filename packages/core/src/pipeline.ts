@@ -4,6 +4,7 @@ import type { Db } from "@pforge/db";
 import { LLM_PRIORITY, type LlmService } from "@pforge/llm";
 import { badRequest, conflict, logger, type SandboxConfig } from "@pforge/shared";
 import { runAgent } from "./agent.ts";
+import type { User } from "./auth.ts";
 import type { EventBus } from "./events.ts";
 import { branchDiff, createWorktree, diffStat, executeMerge, removeWorktree } from "./git.ts";
 import type { KnowledgeService, RetroFinding } from "./knowledge.ts";
@@ -132,6 +133,36 @@ export class TaskPipeline {
       );
       log.info("recovered interrupted run", { runId: r.id, taskId: r.task_id });
     }
+    // The scheduler skips `merging` tasks, so a merge cut off by a crash must go back to a human or it hangs forever.
+    const merging = await this.db.query<{ id: string }>(`select id from tasks where status = 'completed' and merge_status = 'merging'`);
+    for (const t of merging) {
+      await this.tasks.update(
+        t.id,
+        { mergeStatus: "awaiting_human", reviewFeedback: "The merge was interrupted by a restart. Check the base branch, then approve again." },
+        "system",
+      );
+    }
+  }
+
+  /**
+   * Aborts the task's run. The controller stays registered until the run has really stopped (its owner removes it):
+   * dropping it here would let a resume start a second run in the same worktree.
+   */
+  private abortRun(taskId: string, reason: string): void {
+    this.activeControllers.get(taskId)?.abort(new Error(reason));
+  }
+
+  /** Runs `fn` while holding the task, reserved before the first await so that two requests cannot both enter. */
+  private async exclusive<T>(taskId: string, fn: () => Promise<T>): Promise<T> {
+    if (this.activeControllers.has(taskId)) {
+      throw conflict("Task is currently busy (merge or pipeline already running)");
+    }
+    this.activeControllers.set(taskId, new AbortController());
+    try {
+      return await fn();
+    } finally {
+      this.activeControllers.delete(taskId);
+    }
   }
 
   getActiveTaskIds(): string[] {
@@ -139,11 +170,7 @@ export class TaskPipeline {
   }
 
   async pauseTask(taskId: string, actor: string): Promise<Task> {
-    const ac = this.activeControllers.get(taskId);
-    if (ac) {
-      ac.abort(new Error("Paused by user"));
-      this.activeControllers.delete(taskId);
-    }
+    this.abortRun(taskId, "Paused by user");
     return this.tasks.update(taskId, { paused: true }, actor);
   }
 
@@ -154,12 +181,10 @@ export class TaskPipeline {
   }
 
   async cancelTask(taskId: string, actor: string): Promise<Task> {
-    const ac = this.activeControllers.get(taskId);
-    if (ac) {
-      ac.abort(new Error("Cancelled by user"));
-      this.activeControllers.delete(taskId);
-    }
     const task = await this.tasks.get(taskId);
+    if (task.status === "done") throw conflict("Task is already done and cannot be cancelled");
+    if (task.status === "completed" && task.mergeStatus === "merging") throw conflict("Task is being merged and cannot be cancelled");
+    this.abortRun(taskId, "Cancelled by user");
     if (task.worktreePath) {
       const project = await this.projects.get(task.projectId);
       await removeWorktree(project.workingDir, task.worktreePath).catch(() => {});
@@ -169,11 +194,7 @@ export class TaskPipeline {
 
   /** Aborts any active pipeline execution and removes the worktree for a task being deleted. */
   async stopAndCleanupTask(taskId: string): Promise<void> {
-    const ac = this.activeControllers.get(taskId);
-    if (ac) {
-      ac.abort(new Error("Task deleted"));
-      this.activeControllers.delete(taskId);
-    }
+    this.abortRun(taskId, "Task deleted");
     const task = await this.tasks.get(taskId).catch(() => null);
     if (task?.worktreePath) {
       const project = await this.projects.get(task.projectId).catch(() => null);
@@ -189,11 +210,7 @@ export class TaskPipeline {
     );
     const project = await this.projects.get(projectId).catch(() => null);
     for (const r of rows) {
-      const ac = this.activeControllers.get(r.id);
-      if (ac) {
-        ac.abort(new Error("Project deleted"));
-        this.activeControllers.delete(r.id);
-      }
+      this.abortRun(r.id, "Project deleted");
       if (r.worktree_path && project) {
         await removeWorktree(project.workingDir, r.worktree_path).catch(() => {});
       }
@@ -202,55 +219,49 @@ export class TaskPipeline {
 
   /** Human approval on a `completed` task waiting for merge approval. */
   async approveMerge(taskId: string, actor: string): Promise<Task> {
-    if (this.activeControllers.has(taskId)) {
-      throw conflict("Task is currently busy (merge or pipeline already running)");
-    }
-    const task = await this.tasks.get(taskId);
-    if (task.status !== "completed" || task.mergeStatus !== "awaiting_human") {
-      throw badRequest(`Task is not awaiting merge approval (status=${task.status}, mergeStatus=${task.mergeStatus})`);
-    }
-    const project = await this.projects.get(task.projectId);
-    const ac = new AbortController();
-    this.activeControllers.set(taskId, ac);
-    try {
-      await this.tasks.update(taskId, { mergeStatus: "merging" }, actor);
-      await this.performMergeAndAdvance(task, project, actor);
+    return this.exclusive(taskId, async () => {
+      const task = await this.tasks.get(taskId);
+      if (task.status !== "completed" || task.mergeStatus !== "awaiting_human") {
+        throw badRequest(`Task is not awaiting merge approval (status=${task.status}, mergeStatus=${task.mergeStatus})`);
+      }
+      const project = await this.projects.get(task.projectId);
+      try {
+        await this.tasks.update(taskId, { mergeStatus: "merging" }, actor);
+        await this.performMergeAndAdvance(task, project, actor);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        await this.tasks
+          .update(taskId, { mergeStatus: "awaiting_human", reviewFeedback: `Merge failed: ${msg}` }, "system")
+          .catch(() => {});
+        throw err;
+      }
       return this.tasks.get(taskId);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      await this.tasks
-        .update(taskId, { mergeStatus: "awaiting_human", reviewFeedback: `Merge failed: ${msg}` }, "system")
-        .catch(() => {});
-      throw err;
-    } finally {
-      this.activeControllers.delete(taskId);
-    }
+    });
   }
 
   /** Human rejects merge in `completed` state, provides new instructions, and sends back to `in_progress`. */
-  async requestChangesFromCompleted(taskId: string, feedback: string, actor: string): Promise<Task> {
-    if (this.activeControllers.has(taskId)) {
-      throw conflict("Task is currently busy (merge or pipeline already running)");
-    }
-    const task = await this.tasks.get(taskId);
-    if (task.status !== "completed" || task.mergeStatus !== "awaiting_human") {
-      throw badRequest(`Changes can only be requested on a task awaiting merge approval (status=${task.status}, mergeStatus=${task.mergeStatus})`);
-    }
-    await this.tasks.create({
-      projectId: task.projectId,
-      parentId: task.id,
-      title: `Address review feedback`,
-      priority: task.priority,
-      todoMd: feedback,
-      acceptanceCriteria: ["Implement all requested changes from human review"],
-      status: "todo",
-      createdBy: actor,
+  async requestChangesFromCompleted(taskId: string, feedback: string, actor: Pick<User, "id" | "username">): Promise<Task> {
+    const updated = await this.exclusive(taskId, async () => {
+      const task = await this.tasks.get(taskId);
+      if (task.status !== "completed" || task.mergeStatus !== "awaiting_human") {
+        throw badRequest(`Changes can only be requested on a task awaiting merge approval (status=${task.status}, mergeStatus=${task.mergeStatus})`);
+      }
+      await this.tasks.create({
+        projectId: task.projectId,
+        parentId: task.id,
+        title: `Address review feedback`,
+        priority: task.priority,
+        todoMd: feedback,
+        acceptanceCriteria: ["Implement all requested changes from human review"],
+        status: "todo",
+        createdBy: actor.id,
+      });
+      return this.tasks.update(
+        task.id,
+        { status: "in_progress", paused: false, reviewFeedback: feedback, mergeStatus: "changes_requested" },
+        actor.username,
+      );
     });
-    const updated = await this.tasks.update(
-      task.id,
-      { status: "in_progress", paused: false, reviewFeedback: feedback, mergeStatus: "changes_requested" },
-      actor,
-    );
     void this.tick();
     return updated;
   }
@@ -296,7 +307,7 @@ export class TaskPipeline {
         const project = await this.projects.get(task.projectId);
 
         if (task.status === "todo") {
-          await this.handleTodo(task, project);
+          await this.handleTodo(task, project, signal);
         } else if (task.status === "in_progress") {
           await this.handleInProgress(task, project, signal);
         } else if (task.status === "review") {
@@ -337,22 +348,10 @@ export class TaskPipeline {
     return worktreePath;
   }
 
-  private async handleTodo(task: Task, project: Project): Promise<void> {
-    const baseBranch = task.baseBranch || project.mainBranch;
-    const featureBranch = task.featureBranch || `${project.featurePrefix}${task.code.toLowerCase()}`;
-    const wtRoot = resolve(this.dataDir, "worktrees", project.id);
-    const worktreePath = await createWorktree({
-      repoDir: project.workingDir,
-      worktreeRoot: wtRoot,
-      baseBranch,
-      featureBranch,
-    });
-
-    await this.tasks.update(
-      task.id,
-      { status: "in_progress", featureBranch, worktreePath, attempt: task.attempt + 1 },
-      "system",
-    );
+  private async handleTodo(task: Task, project: Project, signal: AbortSignal): Promise<void> {
+    await this.ensureTaskWorktree(task, project);
+    signal.throwIfAborted(); // a pause or cancel during the checkout must not be overwritten below
+    await this.tasks.update(task.id, { status: "in_progress", attempt: task.attempt + 1 }, "system");
   }
 
   private async handleInProgress(task: Task, project: Project, signal: AbortSignal): Promise<void> {
@@ -450,6 +449,8 @@ export class TaskPipeline {
             .join("\n\n"),
         });
 
+        signal.throwIfAborted();
+
         // diagnosing-bugs: no feedback loop means stop and ask for access or artifacts, never guess a fix.
         if (isBug && !impl.ok) {
           const blocked = `Diagnosis of ${next.code} stopped: ${impl.summary}\n${impl.details}`.trim();
@@ -480,6 +481,7 @@ export class TaskPipeline {
             .join("\n\n"),
           extraContext: isBug ? `Diagnosis report from the fixing agent:\n${impl.summary}\n${impl.details}` : "",
         });
+        signal.throwIfAborted();
 
         if (rev.ok) {
           passed = true;
@@ -520,6 +522,7 @@ export class TaskPipeline {
       spec: `Specification:\n${task.specMd || task.todoMd}`,
       extraContext: `Diff Stat:\n${stat}`,
     });
+    signal.throwIfAborted();
 
     if (rev.ok) {
       await this.tasks.update(task.id, { status: "completed", reviewFeedback: rev.summary, mergeStatus: "pending" }, "system");
@@ -620,6 +623,10 @@ export class TaskPipeline {
       .filter(Boolean)
       .join("\n\n");
 
+    // When one reviewer fails, stop the other and wait for it: it must not keep running after this stage has ended.
+    const siblings = new AbortController();
+    const signal = AbortSignal.any([p.signal, siblings.signal]);
+    let failure: { error: unknown } | null = null;
     const run = (axis: "standards" | "spec", systemPrompt: string) =>
       runAgent({
         db: this.db,
@@ -637,9 +644,13 @@ export class TaskPipeline {
         allowWrite: false,
         readDocs: p.readDocs,
         maxSteps: p.scope === "task" ? 16 : 14,
-        signal: p.signal,
+        signal,
         systemPrompt,
         userPrompt,
+      }).catch((error: unknown) => {
+        failure ??= { error };
+        siblings.abort(error);
+        return null;
       });
 
     const [standards, spec] = await Promise.all([
@@ -673,6 +684,8 @@ export class TaskPipeline {
           .join("\n\n"),
       ),
     ]);
+
+    if (!standards || !spec) throw (failure as { error: unknown } | null)?.error;
 
     const verdict = (ok: boolean) => (ok ? "pass" : "fail");
     return {
@@ -713,6 +726,8 @@ export class TaskPipeline {
       taskId: task.id,
       signal,
     });
+
+    signal.throwIfAborted();
 
     // Fail closed: only an explicit `"approved": true` merges; anything unparseable goes to a human.
     let approved = false;

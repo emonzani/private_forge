@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy, onMount, untrack } from "svelte";
+  import { onDestroy, untrack } from "svelte";
   import { flip } from "svelte/animate";
   import { fly } from "svelte/transition";
   import Icon from "../components/Icon.svelte";
@@ -93,7 +93,10 @@
     return "";
   }
 
+  let loadSeq = 0;
+
   async function load(includeDiff = true) {
+    const seq = ++loadSeq;
     error = "";
     try {
       const qs = scopeProjectOnly && project ? `?projectId=${encodeURIComponent(project.id)}` : "";
@@ -101,11 +104,16 @@
         api<RunSummary[]>(`/api/v1/runs${qs}`),
         sandbox ? Promise.resolve(sandbox) : api<SandboxStatus>("/api/v1/sandbox/status").catch(() => null),
       ]);
+      if (seq !== loadSeq) return; // a newer load (other project or filter) has started
       runs = list;
       if (sbx && !sandbox) sandbox = sbx;
       const target = selectedId && list.some((r) => r.id === selectedId) ? selectedId : list[0]?.id ?? null;
       if (target) await openRun(target, includeDiff || target !== detail?.id);
-      else detail = null;
+      else {
+        selectedId = null;
+        detail = null;
+        runDiff = null;
+      }
     } catch (e) {
       error = e instanceof Error ? e.message : String(e);
     } finally {
@@ -116,25 +124,30 @@
   async function openRun(id: string, fetchDiff = true) {
     selectedId = id;
     try {
-      detail = await api<RunDetail>(`/api/v1/runs/${id}`);
+      const run = await api<RunDetail>(`/api/v1/runs/${id}`);
+      if (selectedId !== id) return;
+      if (detail?.id !== id) runDiff = null;
+      detail = run;
       if (fetchDiff) {
-        runDiff = await api<typeof runDiff>(`/api/v1/runs/${id}/diff`).catch(() => null);
+        const diff = await api<typeof runDiff>(`/api/v1/runs/${id}/diff`).catch(() => null);
+        if (selectedId === id) runDiff = diff;
       }
     } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
+      if (selectedId === id) error = e instanceof Error ? e.message : String(e);
     }
   }
 
   async function cancelRun() {
     if (!detail) return;
-    await api(`/api/v1/runs/${detail.id}/cancel`, { method: "POST", body: {} });
-    await load(true);
+    try {
+      await api(`/api/v1/runs/${detail.id}/cancel`, { method: "POST", body: {} });
+      await load(true);
+    } catch (e) {
+      error = e instanceof Error ? e.message : String(e);
+    }
   }
 
   let debounceTimer: ReturnType<typeof setTimeout> | null = null;
-  onMount(() => {
-    void load(true);
-  });
   onDestroy(() => {
     if (debounceTimer) clearTimeout(debounceTimer);
   });

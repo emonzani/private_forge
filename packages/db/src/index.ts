@@ -26,23 +26,33 @@ function wrap(driver: Db["driver"], raw: RawQuery, tx: Db["tx"], close: () => Pr
   };
 }
 
+/** PostgreSQL rejects NUL characters in text, and lone surrogates (a sliced emoji) in jsonb: replace them before they fail the query. */
+function storable(text: string): string {
+  return text.replaceAll("\0", "").replace(/\p{Surrogate}/gu, "?");
+}
+
+function storableJson(v: unknown): string {
+  return JSON.stringify(v, (_key, x: unknown) => (typeof x === "string" ? storable(x) : x));
+}
+
 function param(v: unknown): unknown {
   if (v === undefined) return null;
   if (v instanceof Date) return v.toISOString();
-  if (v && typeof v === "object" && !Array.isArray(v)) return JSON.stringify(v);
+  if (typeof v === "string") return storable(v);
+  if (v && typeof v === "object" && !Array.isArray(v)) return storableJson(v);
   if (Array.isArray(v)) {
-    if (v.some((x) => x && typeof x === "object")) return JSON.stringify(v);
+    if (v.some((x) => x && typeof x === "object")) return storableJson(v);
     return pgArray(v);
   }
   return v;
 }
 
 export function pgArray(values: unknown[]): string {
-  return "{" + values.map((x) => (x == null ? "NULL" : `"${String(x).replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`)).join(",") + "}";
+  return "{" + values.map((x) => (x == null ? "NULL" : `"${storable(String(x)).replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`)).join(",") + "}";
 }
 
 export function asJson(v: unknown): string {
-  return JSON.stringify(v ?? null);
+  return storableJson(v ?? null);
 }
 
 export async function connect(url: string): Promise<Db> {

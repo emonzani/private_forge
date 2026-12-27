@@ -71,4 +71,28 @@ describe("git safety", () => {
     await removeWorktree(repo, wt);
     expect(existsSync(wt)).toBe(false);
   });
+
+  it("recreates a worktree whose directory was deleted outside git", async () => {
+    const opts = { repoDir: repo, worktreeRoot: join(tmp, "wts"), baseBranch: "main", featureBranch: "feature-z" };
+    rmSync(await createWorktree(opts), { recursive: true, force: true });
+    expect(existsSync(join(await createWorktree(opts), "app.txt"))).toBe(true);
+  });
+
+  it("can repeat a squash merge whose push failed", async () => {
+    const squash = () =>
+      executeMerge({
+        projectId: "p1",
+        repoDir: repo,
+        baseBranch: "main",
+        featureBranch: "feature-x",
+        policy: { target: "remote-direct", strategy: "squash", approval: "human", deleteBranch: false },
+        title: "squash feature",
+        body: "",
+      });
+    await expect(squash()).rejects.toThrow(); // no "origin" yet
+    git(tmp, "init", "--bare", "origin.git");
+    git(repo, "remote", "add", "origin", join(tmp, "origin.git"));
+    expect((await squash()).ok).toBe(true);
+    expect(git(repo, "show", "origin/main:feature.txt")).toBe("feature");
+  });
 });

@@ -24,12 +24,14 @@ async function fetchJson<T>(url: string, apiKey?: string | null, timeoutMs = 500
 /**
  * Probes an OpenAI-compatible local LLM server (llama.cpp, strata, ninfer, ollama, etc.)
  * to detect health, model name, context window, tool/reasoning capabilities, and parallelism (`total_slots`).
+ * Values the server does not report (busy, restarting) keep their `previous` value instead of a generic default.
  */
 export async function probeEndpoint(
   endpointId: string,
   baseUrl: string,
   kind: LlmKind,
   apiKey?: string | null,
+  previous?: Pick<LlmProbeResult, "totalSlots" | "nCtx" | "supportsTools" | "supportsReasoning">,
 ): Promise<LlmProbeResult> {
   const root = normalizeServerRoot(baseUrl);
   const checkedAt = new Date().toISOString();
@@ -37,11 +39,11 @@ export async function probeEndpoint(
   let healthy = false;
   let status: "ok" | "loading" | "error" = "error";
   let error: string | undefined;
-  let totalSlots = 1;
-  let nCtx = 32768;
+  let totalSlots = previous?.totalSlots ?? 1;
+  let nCtx = previous?.nCtx ?? 32768;
   let modelId: string | undefined;
-  let supportsTools = true;
-  let supportsReasoning = false;
+  let supportsTools = previous?.supportsTools ?? true;
+  let supportsReasoning = previous?.supportsReasoning ?? false;
   let endpointMetrics = false;
   let slots: LlmSlotInfo[] = [];
 
